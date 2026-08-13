@@ -81,6 +81,19 @@ TIER_DOMAIN_MULT = {1: 1.0, 2: 0.80, 3: 0.55, 4: 0.0}
 
 TEST_ROLE_TOKENS = ["test", "qa", "quality", "automation", "sdet", "engineer in test"]
 
+# Negation prefixes — lines starting with these are stripped before keyword matching
+_NEGATION_PREFIXES = ("no ", "not ", "without ", "no-", "non-")
+
+
+def _strip_negated(text):
+    """Remove sentences/clauses that explicitly negate the keyword (e.g. 'No network protocol')."""
+    import re
+    # Remove clauses like "no network ...", "not network ...", "without network ..."
+    text = re.sub(r'\bno\s+network\b[^.;,\n]*', ' ', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bnot\s+network\b[^.;,\n]*', ' ', text, flags=re.IGNORECASE)
+    text = re.sub(r'\bwithout\s+network\b[^.;,\n]*', ' ', text, flags=re.IGNORECASE)
+    return text
+
 
 def _contains_any(text, phrases):
     for p in phrases:
@@ -91,7 +104,7 @@ def _contains_any(text, phrases):
 
 def classify_tier(title, description=""):
     t = (title or "").lower()
-    d = (description or "").lower()
+    d = _strip_negated((description or "").lower())
 
     is_test_titled = any(tok in t for tok in ["test", "sdet", " qa", "qa ", "quality"])
 
@@ -103,14 +116,28 @@ def classify_tier(title, description=""):
     if _contains_any(t, TIER1_TITLES):
         return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
 
-    # Title has networking keywords even if not in TIER1_TITLES list
+    # Title has networking keywords even if not in TIER1_TITLES list.
+    # "security qa"/"security test" alone is NOT enough — could be web app security.
+    # Must have network-specific signal in title OR description upgrade.
     NET_TITLE_SIGNALS = [
         "network", "networking", "network platform", "network protocol",
-        "l2/l3", "l2 l3", "routing", "switching", "security test",
-        "security qa", "security validation", "cybersecurity",
+        "l2/l3", "l2 l3", "routing", "switching",
+        "security test", "security qa", "security validation", "cybersecurity",
+    ]
+    WEBAPPSEC_SIGNALS = [
+        "owasp", "appsec", "web application security", "web app security",
+        "sql injection", "xss", "burp suite", "penetration test",
+        "vulnerability scan",
     ]
     if is_test_titled and _contains_any(t, NET_TITLE_SIGNALS):
-        return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
+        # Demote back to Tier 2 if clearly a web/app security role, not network
+        is_network_sec = _contains_any(t, ["network", "networking", "routing", "switching", "l2", "l3"])
+        has_webappsec = any(kw in d for kw in WEBAPPSEC_SIGNALS)
+        no_network_in_desc = not any(kw in d for kw in ["routing", "switching", "firewall test", "network protocol test", "bgp", "ospf", "packet"])
+        if not is_network_sec and has_webappsec and no_network_in_desc:
+            pass  # fall through to tier 2/3 classification below
+        else:
+            return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
 
     if _contains_any(t, TIER2_TITLES):
         # Upgrade to tier 1 if description has strong networking content
@@ -146,6 +173,13 @@ NET_STRONG = [
     "ndr", "netconf", "yang", "snmp", "network controller", "sd-wan", "sase",
     "network telemetry", "traffic generation", "packet replay",
     "linux networking", "network infrastructure",
+    # protocol keywords
+    "ethernet", "arp", "icmp", "stp", "rstp", "mpls", "gre", "ipsec",
+    "802.1q", "802.1x", "lldp", "lacp", "spanning tree",
+    "l2", "l3", "layer 2", "layer 3", "data plane", "control plane",
+    "network stack", "socket programming", "raw socket",
+    "packet capture", "tcpdump", "pcap", "ixia", "spirent", "trex",
+    "network emulation", "network simulation",
 ]
 SEC_SIGNALS = [
     "network security", "security testing", "security appliance",
@@ -221,29 +255,85 @@ def _is_junior(text):
 # Dimension scorers
 # ---------------------------------------------------------------------------
 def _domain_score(text, tier, mult):
-    """DOMAIN dimension (max 40). Networking/security signal, tier-gated."""
-    net_hits = _matches(text, NET_STRONG)
-    sec_hits = _matches(text, SEC_SIGNALS)
-    matched = sorted(set(net_hits + sec_hits))
+    """DOMAIN dimension (max 40). Measures ROLE RELEVANCE, not keyword count.
 
-    raw = 0
-    raw += min(40, len(net_hits) * 10)        # strong networking: +10 each
-    raw += min(15, len(sec_hits) * 5)         # security: +5 each
-    raw = min(40, raw)
+    Three evidence tiers:
+    HIGH (15 pts each, max 30): role explicitly tests/validates network platforms,
+        protocols are core responsibility, packet/traffic analysis is the job.
+    MED (5 pts each, max 20): protocols listed as required skills, network product
+        is the subject under test.
+    LOW (2 pts each, max 8): networking mentioned as context, general infra refs.
 
-    # Pure web/UI/mobile with zero networking signal => cap at 10.
+    Total capped at 40. Tier gate applied after. Web/UI signal with no networking
+    caps at 10 to prevent UI SDET inflating via infra keywords.
+    """
+    # HIGH evidence — role responsibility phrases (must be networking-specific)
+    HIGH_EVIDENCE = [
+        # Core network test/validation responsibilities
+        "network platform", "routing platform", "switching platform",
+        "network appliance testing", "network device testing",
+        "network protocol test", "network protocol validation", "network validation",
+        "packet analysis", "traffic analysis", "packet capture",
+        "network security testing", "firewall testing",
+        "network automation", "network test automation",
+        "routing and switching", "routing & switching",
+        "data center networking", "data center network",
+        "network infrastructure testing", "network infrastructure validation",
+        "network emulation", "network simulation",
+        "traffic generation", "packet replay",
+        "spirent", "ixia", "trex", "tcpdump", "pcap",
+        # Strong protocol signals
+        "ospf", "bgp", "mpls", "ipsec", "vxlan", "evpn",
+        "l2/l3", "l2 l3", "layer 2 and layer 3",
+        "netconf", "yang", "restconf",
+        "sd-wan", "sase", "ndr",
+    ]
+    # MED evidence — protocols/tools listed as required skills
+    MED_EVIDENCE = [
+        "tcp/ip", "tcp ip", "udp", "icmp", "arp", "vlan", "stp", "rstp",
+        "spanning tree", "lldp", "lacp", "802.1q", "802.1x",
+        "wireshark", "network protocol", "network appliance",
+        "network security", "firewall", "ips/ids", "ips", "ids",
+        "proxy", "icap", "snmp", "dhcp", "dns",
+        "network controller", "network telemetry",
+        "linux networking", "network infrastructure",
+        "routing", "switching",
+        "packet inspection", "network stack",
+    ]
+    # LOW evidence — networking as context, weak signals
+    LOW_EVIDENCE = [
+        "networking", "network", "infrastructure",
+        "distributed systems", "cloud networking",
+        "ethernet", "socket", "http/https",
+    ]
+
+    high_hits = _matches(text, HIGH_EVIDENCE)
+    med_hits  = _matches(text, MED_EVIDENCE)
+    low_hits  = _matches(text, LOW_EVIDENCE)
+
+    # Points: HIGH is weighted by role-relevance, not count
+    # First HIGH hit is worth most; diminishing returns after 2
+    high_score = 0
+    if len(high_hits) >= 1: high_score += 15
+    if len(high_hits) >= 2: high_score += 10
+    if len(high_hits) >= 3: high_score +=  8
+    if len(high_hits) >= 5: high_score +=  5
+    high_score = min(30, high_score)
+
+    med_score = min(15, len(med_hits) * 3)
+    low_score = min(5,  len(low_hits) * 1)
+
+    raw = min(40, high_score + med_score + low_score)
+
+    # Pure web/UI/mobile with no HIGH/MED networking evidence => cap at 8
     web_hits = _matches(text, WEB_UI_MOBILE)
-    if web_hits and not net_hits:
-        raw = min(raw, 10)
+    if web_hits and not high_hits and not med_hits:
+        raw = min(raw, 8)
 
-    # Tier gate: a tier's max achievable domain share.
+    # Tier gate: tier 1 gets full, tier 2 gets 80%, tier 3 gets 55%, tier 4 = 0
     capped = int(round(min(raw, 40 * mult)))
-    # Give adjacent/generic tiers a small floor so they are not zeroed out
-    # purely for lacking network keywords (their tier still qualifies them).
-    if tier in (2, 3):
-        floor = int(round(40 * mult * 0.5))
-        if capped < floor:
-            capped = floor
+
+    matched = sorted(set(high_hits + med_hits))
     return capped, matched
 
 
@@ -345,8 +435,11 @@ _TEST_SYS_TERMS = [
     "end-to-end testing", "acceptance testing", "test planning",
     "test strategy", "test cases", "defect management", "bug reporting",
     "verification & testing", "product verification", "product testing",
-    "validation testing", "network testing", "protocol testing",
-    "platform testing", "hardware testing", "performance testing",
+    "validation testing", "network testing", "platform testing",
+    "hardware testing", "performance testing",
+    # Network-specific validation (not in domain scoring)
+    "protocol testing", "protocol validation", "network validation",
+    "platform validation", "device validation",
 ]
 
 
@@ -398,6 +491,7 @@ def score_job(title, description, location="", experience_text=""):
     experience_text = experience_text or ""
 
     text = f"{title}\n{description}\n{location}\n{experience_text}".lower()
+    text = _strip_negated(text)
     tier, tier_label, mult = classify_tier(title, description)
 
     rejection_reasons = []
@@ -438,29 +532,44 @@ def score_job(title, description, location="", experience_text=""):
     if not any(tok in text for tok in TEST_ROLE_TOKENS):
         rejection_reasons.append("no_test_qa_terms")
 
-    # --- priority label (networking/security domain must dominate) ---
+    # --- priority label ---
+    # Networking/security domain score is the PRIMARY signal.
+    # A strong network test role (no security) must rank above generic SDET.
+    # P0: outside-India remote + strong networking domain
+    # P1: strong networking domain (security optional bonus)
+    # P2: good networking/security with manual+auto mix
+    # P3: SDET/QA with meaningful network overlap
+    # P4: generic QA/SDET, low network relevance
     if rejection_reasons or total < 45:
         priority = "REJECT"
-    elif total >= 88 and domain_sc >= 25 and loc_sc >= 4:
-        priority = "P0"   # Dream: outside India remote + strong network domain
-    elif total >= 80 and (domain_sc >= 20 or sec_sc >= 10):
-        priority = "P1"   # Excellent: strong network/security match
-    elif total >= 70 and (domain_sc >= 15 or sec_sc >= 6):
-        priority = "P2"   # Good: network/security QA, manual+auto mix acceptable
+    elif tier == 1 and domain_sc == 40 and loc_sc >= 5:
+        priority = "P0"   # Perfect domain + outside India remote = highest priority
+    elif total >= 75 and domain_sc >= 30:
+        priority = "P0"   # Very high score with strong networking domain
+    elif total >= 65 and domain_sc >= 25:
+        priority = "P1"   # Strong networking domain (security is bonus, not required)
+    elif total >= 60 and (domain_sc >= 20 or sec_sc >= 10):
+        priority = "P2"   # Good: solid networking or security QA
     elif total >= 55:
-        priority = "P3"   # Fallback: SDET/QA with some network overlap
+        priority = "P3"   # Fallback: some network overlap
     elif total >= 45:
-        priority = "P4"   # Low priority
+        priority = "P4"
     else:
         priority = "REJECT"
 
     # --- eligibility + apply decision ---
+    # Domain is the PRIMARY qualifier. A perfect Tier 1 domain score (40/40)
+    # is sufficient to auto-apply regardless of security/automation gap.
+    # This avoids penalising pure network test roles that aren't security-focused.
     if rejection_reasons:
         total = 0
         eligibility, apply_decision, priority = "HARD_REJECT", "REJECT", "REJECT"
-    elif total >= AUTO_APPLY_MIN:
+    elif tier == 1 and domain_sc >= 35 and loc_sc >= 3:
+        # Strong Tier 1 domain evidence: auto-apply when location is reasonable
         eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
-    elif total >= REVIEW_MIN:
+    elif total >= AUTO_APPLY_MIN and domain_sc >= 20:
+        eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
+    elif total >= REVIEW_MIN and domain_sc >= 10:
         eligibility, apply_decision = "REVIEW", "REVIEW"
     elif total >= STORE_MIN:
         eligibility, apply_decision = "LOW_SCORE", "STORE"
