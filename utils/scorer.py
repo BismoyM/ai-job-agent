@@ -91,6 +91,7 @@ def _contains_any(text, phrases):
 
 def classify_tier(title, description=""):
     t = (title or "").lower()
+    d = (description or "").lower()
 
     is_test_titled = any(tok in t for tok in ["test", "sdet", " qa", "qa ", "quality"])
 
@@ -101,14 +102,36 @@ def classify_tier(title, description=""):
 
     if _contains_any(t, TIER1_TITLES):
         return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
+
+    # Title has networking keywords even if not in TIER1_TITLES list
+    NET_TITLE_SIGNALS = [
+        "network", "networking", "network platform", "network protocol",
+        "l2/l3", "l2 l3", "routing", "switching", "security test",
+        "security qa", "security validation", "cybersecurity",
+    ]
+    if is_test_titled and _contains_any(t, NET_TITLE_SIGNALS):
+        return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
+
     if _contains_any(t, TIER2_TITLES):
+        # Upgrade to tier 1 if description has strong networking content
+        net_desc_hits = sum(1 for kw in NET_STRONG if kw in d)
+        if net_desc_hits >= 3:
+            return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
         return 2, TIER_LABELS[2], TIER_DOMAIN_MULT[2]
+
     if _contains_any(t, TIER3_TITLES):
+        # Upgrade to tier 1 if description has strong networking content
+        net_desc_hits = sum(1 for kw in NET_STRONG if kw in d)
+        if net_desc_hits >= 3:
+            return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
         return 3, TIER_LABELS[3], TIER_DOMAIN_MULT[3]
 
     # No title match: infer from content, else unrelated.
-    full = f"{t} {(description or '').lower()}"
+    full = f"{t} {d}"
     if any(tok in full for tok in TEST_ROLE_TOKENS):
+        net_desc_hits = sum(1 for kw in NET_STRONG if kw in d)
+        if net_desc_hits >= 3:
+            return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
         return 3, TIER_LABELS[3], TIER_DOMAIN_MULT[3]
     return 4, TIER_LABELS[4], TIER_DOMAIN_MULT[4]
 
@@ -144,9 +167,10 @@ NETFIT_LOW = ["linux", "rest api", "http/https", "http", "https", "infrastructur
 
 # Security fit pools (15 pts).
 SECFIT_HIGH = ["network security testing", "security validation", "firewall testing",
-               "ips/ids testing", "threat detection", "ndr", "security appliance"]
+               "ips/ids testing", "threat detection", "ndr", "security appliance",
+               "network security", "security appliance testing", "security product"]
 SECFIT_MED = ["cybersecurity", "security testing", "penetration testing",
-              "vulnerability", "siem"]
+              "vulnerability", "siem", "security qa", "security verification"]
 SECFIT_LOW = ["security", "authentication", "encryption"]
 
 # Automation fit pools (10 pts).
@@ -320,6 +344,9 @@ _TEST_SYS_TERMS = [
     "integration testing", "system testing", "exploratory testing",
     "end-to-end testing", "acceptance testing", "test planning",
     "test strategy", "test cases", "defect management", "bug reporting",
+    "verification & testing", "product verification", "product testing",
+    "validation testing", "network testing", "protocol testing",
+    "platform testing", "hardware testing", "performance testing",
 ]
 
 
