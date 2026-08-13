@@ -1,0 +1,912 @@
+"""
+LinkedIn scraper + Easy Apply automation (hardened).
+
+Safety guarantees:
+  * Login is verified; run aborts if login fails (never applies logged-out).
+  * Dedup is checked BEFORE scraping detail and again BEFORE applying.
+  * SUBMITTED is written only after confirmation text is verified.
+  * If submission cannot be confirmed -> status = UNKNOWN (never retried auto).
+  * Every SUBMITTED application captures a screenshot + confirmation text.
+  * Respects per-run cap, daily limits, and rate limiting.
+  * Never bypasses CAPTCHA / security checks.
+"""
+
+import os
+import time
+import random
+import logging
+from datetime import datetime, timezone
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait, Select as SeleniumSelect
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import (
+    TimeoutException, NoSuchElementException, StaleElementReferenceException,
+    ElementClickInterceptedException, WebDriverException,
+)
+
+from utils.scorer import score_job, AUTO_APPLY_MIN
+from utils.dedup import (
+    normalize_url, compute_job_hash, extract_source_job_id, is_duplicate,
+    already_applied,
+)
+from utils.rate_limiter import RateLimiter, PortalBlocked, RateLimitExceeded
+import db.store as store
+
+logger = logging.getLogger(__name__)
+
+PORTAL = "linkedin"
+BASE_URL = "https://www.linkedin.com"
+EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs", "evidence")
+
+# Search queries: 60% networking, 25% security, 10% hybrid manual+automation,
+# 5% SDET fallback — all targeting international remote (f_WT=2).
+SEARCH_CONFIGS = [
+    # Tier 1 networking - international remote (P0 targets)
+    {"query": "Network Test Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Network QA Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Network Automation Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Network Security Test Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Network Validation Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Network Protocol Test Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Network Security QA", "location": "remote", "f_WT": "2"},
+    # Security
+    {"query": "Security Test Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Cybersecurity Test Engineer", "location": "remote", "f_WT": "2"},
+    {"query": "Security Validation Engineer", "location": "remote", "f_WT": "2"},
+    # SDET fallback - only with networking domain
+    {"query": "SDET network", "location": "remote", "f_WT": "2"},
+    {"query": "SDET networking security", "location": "remote", "f_WT": "2"},
+]
+
+# Backwards-compat alias (some callers/tests may reference JOB_TITLES).
+JOB_TITLES = [c["query"] for c in SEARCH_CONFIGS]
+
+CONFIRM_PHRASES = ["application submitted", "applied", "your application was sent"]
+
+
+def build_driver(headless: bool = False):
+    opts = Options()
+    # Use a persistent Chrome profile so LinkedIn session survives between runs
+    profile_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "chrome_profiles", "linkedin")
+    os.makedirs(profile_dir, exist_ok=True)
+    # Remove stale lock files that prevent Chrome from starting
+    for lock in ("SingletonLock", "SingletonSocket", "lockfile"):
+        lf = os.path.join(profile_dir, lock)
+        if os.path.exists(lf):
+            try:
+                os.remove(lf)
+            except OSError:
+                pass
+    # NOTE: LinkedIn detects headless Chrome and blocks login — never use headless
+    opts.add_argument(f"--user-data-dir={profile_dir}")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--window-size=1400,900")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_argument(
+        "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    opts.add_experimental_option("prefs", {
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+    })
+    driver = webdriver.Chrome(options=opts)
+    # Patch navigator.webdriver fingerprint
+    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+        "source": (
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            "window.chrome = { runtime: {} };"
+            "Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3]});"
+            "Object.defineProperty(navigator, 'languages', {get: () => ['en-US','en']});"
+        )
+    })
+    return driver
+
+
+def _is_logged_in(driver) -> bool:
+    url = driver.current_url
+    if any(x in url for x in ["/feed", "/jobs", "/mynetwork", "linkedin.com/in/"]):
+        return True
+    try:
+        driver.find_element(By.CSS_SELECTOR, "img.global-nav__me-photo, .global-nav__me")
+        return True
+    except NoSuchElementException:
+        return False
+
+
+def login(driver, email: str, password: str) -> bool:
+    """Verify session or log in. Returns True only if logged-in state confirmed."""
+    logger.info("LinkedIn: checking session...")
+    driver.get(f"{BASE_URL}/feed/")
+    time.sleep(2)
+    if _is_logged_in(driver):
+        logger.info("✅ LinkedIn: existing session reused.")
+        return True
+
+    logger.info("LinkedIn: logging in...")
+    driver.get(f"{BASE_URL}/login")
+    def _first_visible(css):
+        """Return first visible element matching css, or None."""
+        for el in driver.find_elements(By.CSS_SELECTOR, css):
+            if el.is_displayed() and el.is_enabled():
+                return el
+        return None
+
+    wait = WebDriverWait(driver, 15)
+    try:
+        # LinkedIn randomizes IDs; use type/autocomplete attrs + pick first VISIBLE field
+        wait.until(lambda d: _first_visible("input[type='email'], input[autocomplete*='username']"))
+        email_field = _first_visible("input[type='email'], input[autocomplete*='username']")
+        email_field.click()
+        time.sleep(0.3)
+        email_field.clear()
+        email_field.send_keys(email)
+        time.sleep(0.8)
+
+        pwd_field = _first_visible("input[type='password'], input[autocomplete*='password']")
+        if not pwd_field:
+            raise TimeoutException("password field not found")
+        pwd_field.click()
+        time.sleep(0.3)
+        pwd_field.clear()
+        pwd_field.send_keys(password)
+        time.sleep(0.8)
+
+        # Try submit button, fall back to Enter key
+        try:
+            btn = _first_visible("button[type='submit'], button[data-litms-control-urn*='login']")
+            if btn:
+                btn.click()
+            else:
+                pwd_field.send_keys(Keys.RETURN)
+        except Exception:
+            pwd_field.send_keys(Keys.RETURN)
+    except TimeoutException:
+        driver.save_screenshot("logs/linkedin_login_fail.png")
+        logger.error("❌ LinkedIn: login form not found — screenshot at logs/linkedin_login_fail.png")
+        return False
+
+    time.sleep(4)
+    current = driver.current_url
+    # Do NOT bypass CAPTCHA — wait for the human to solve it, then re-verify.
+    if any(x in current for x in ["checkpoint", "challenge", "captcha", "security"]):
+        logger.warning("⚠️ LinkedIn: verification/CAPTCHA required — approve on your mobile or solve in the browser (waiting up to 3 min)...")
+        for _ in range(36):
+            time.sleep(5)
+            if _is_logged_in(driver):
+                logger.info("✅ LinkedIn: verification passed.")
+                return True
+        logger.error("❌ LinkedIn: verification timed out after 3 min.")
+        return False
+
+    if _is_logged_in(driver):
+        logger.info("✅ LinkedIn: login successful.")
+        return True
+    logger.error("❌ LinkedIn: login failed (url=%s).", current)
+    return False
+
+
+def search_jobs(driver, config, limiter: RateLimiter) -> list:
+    """Return a list of unique job detail URLs for a search config.
+
+    `config` may be a SEARCH_CONFIGS dict or a plain title string (back-compat).
+    Uses the international-remote LinkedIn job search (f_WT=2, past week).
+    """
+    if isinstance(config, str):
+        config = {"query": config, "location": "remote", "f_WT": "2"}
+    query = config["query"]
+    location = config.get("location", "remote")
+    f_wt = config.get("f_WT", "2")
+    search_url = (
+        f"{BASE_URL}/jobs/search/?keywords={query.replace(' ', '%20')}"
+        f"&location={location.replace(' ', '%20')}"
+        f"&f_AL=true&f_WT={f_wt}&f_TPR=r604800&sortBy=DD"
+    )
+    limiter.wait()
+    driver.get(search_url)
+    try:
+        WebDriverWait(driver, 12).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "a.job-card-container__link, a.job-card-list__title"))
+        )
+    except TimeoutException:
+        if limiter.check_response_text(driver.page_source[:5000]):
+            raise PortalBlocked("LinkedIn bot wall on search")
+        logger.info("  LinkedIn: no cards for '%s'", query)
+        return []
+
+    for _ in range(3):
+        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(1.5)
+
+    links = []
+    cards = driver.find_elements(
+        By.CSS_SELECTOR, "a.job-card-container__link, a.job-card-list__title"
+    )
+    for card in cards:
+        try:
+            href = card.get_attribute("href")
+        except StaleElementReferenceException:
+            continue
+        if href and "/jobs/view/" in href:
+            links.append(href.split("?")[0])
+    return list(dict.fromkeys(links))
+
+
+def scrape_job_cards(driver) -> list:
+    """Extract lightweight job data from search result cards (no detail page visit).
+
+    Returns list of dicts: url, title, company, location, easy_apply.
+    Avoids per-job detail page loads which are throttled by LinkedIn.
+    Uses broad selectors to handle LinkedIn's frequently changing class names.
+    """
+    results = []
+    seen_urls = set()
+
+    # Try structured card containers first, then fall back to raw link scan
+    card_containers = driver.find_elements(
+        By.CSS_SELECTOR,
+        "li.job-card-container, li.jobs-search-results__list-item, "
+        "li[class*='job-card'], li[data-occludable-job-id]"
+    )
+
+    if card_containers:
+        for li in card_containers:
+            try:
+                link_el = None
+                for sel in ["a[href*='/jobs/view/']", "a.job-card-container__link", "a.job-card-list__title"]:
+                    els = li.find_elements(By.CSS_SELECTOR, sel)
+                    if els:
+                        link_el = els[0]
+                        break
+                if not link_el:
+                    continue
+                href = link_el.get_attribute("href") or ""
+                if "/jobs/view/" not in href:
+                    continue
+                url = href.split("?")[0]
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+
+                title = link_el.text.strip()
+                if not title:
+                    for sel in ["h3", "h4", ".job-card-list__title", ".job-card-container__link"]:
+                        els = li.find_elements(By.CSS_SELECTOR, sel)
+                        if els and els[0].text.strip():
+                            title = els[0].text.strip()
+                            break
+
+                company = ""
+                for sel in [".job-card-container__primary-description",
+                            ".job-card-container__company-name",
+                            ".artdeco-entity-lockup__subtitle",
+                            "h4", ".job-card-list__company-name"]:
+                    els = li.find_elements(By.CSS_SELECTOR, sel)
+                    if els and els[0].text.strip():
+                        company = els[0].text.strip()
+                        break
+
+                location = ""
+                for sel in [".job-card-container__metadata-item",
+                            ".job-card-container__metadata-wrapper",
+                            ".artdeco-entity-lockup__caption",
+                            "li.job-card-container__metadata-item"]:
+                    els = li.find_elements(By.CSS_SELECTOR, sel)
+                    if els and els[0].text.strip():
+                        location = els[0].text.strip()
+                        break
+
+                easy_apply = bool(li.find_elements(By.XPATH, ".//*[contains(text(),'Easy Apply')]"))
+                if title and url:
+                    results.append({
+                        "url": url, "title": title, "company": company,
+                        "location": location, "easy_apply": easy_apply,
+                        "description": "",
+                        "remote_type": "REMOTE" if "remote" in location.lower() else "UNKNOWN",
+                    })
+            except StaleElementReferenceException:
+                continue
+
+    # Fallback: scan all job links on page
+    if not results:
+        for a in driver.find_elements(By.CSS_SELECTOR, "a[href*='/jobs/view/']"):
+            try:
+                href = a.get_attribute("href") or ""
+                url = href.split("?")[0]
+                if "/jobs/view/" not in url or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                title = a.text.strip()
+                if not title:
+                    try:
+                        title = a.find_element(By.CSS_SELECTOR, "span, strong").text.strip()
+                    except Exception:
+                        pass
+                if title and url:
+                    results.append({
+                        "url": url, "title": title, "company": "", "location": "",
+                        "easy_apply": False, "description": "",
+                        "remote_type": "UNKNOWN",
+                    })
+            except StaleElementReferenceException:
+                continue
+
+    return results
+
+
+def _safe_text(driver, selector: str) -> str:
+    try:
+        return driver.find_element(By.CSS_SELECTOR, selector).text.strip()
+    except (NoSuchElementException, StaleElementReferenceException):
+        return ""
+
+
+def scrape_job_details(driver, url: str, limiter: RateLimiter):
+    try:
+        limiter.wait()
+        driver.set_page_load_timeout(15)
+        try:
+            driver.get(url)
+        except WebDriverException:
+            pass  # page_load_timeout raises — still try to read what loaded
+        # Wait for any h1 or the job details pane — LinkedIn changes class names frequently
+        WebDriverWait(driver, 12).until(EC.presence_of_element_located(
+            (By.CSS_SELECTOR, "h1, .job-details-jobs-unified-top-card__job-title, "
+             ".jobs-unified-top-card__job-title, #job-details, .jobs-description")
+        ))
+    except TimeoutException:
+        if limiter.check_response_text(driver.page_source[:5000]):
+            raise PortalBlocked("LinkedIn bot wall on detail")
+        logger.warning("  LinkedIn: detail load timeout %s", url)
+        return None
+    except WebDriverException as e:
+        logger.warning("  LinkedIn: detail error %s: %s", url, e)
+        return None
+
+    title = (_safe_text(driver, "h1.job-details-jobs-unified-top-card__job-title")
+             or _safe_text(driver, ".jobs-unified-top-card__job-title")
+             or _safe_text(driver, "h1"))
+    company = (_safe_text(driver, "a.job-details-jobs-unified-top-card__company-name")
+               or _safe_text(driver, ".jobs-unified-top-card__company-name")
+               or _safe_text(driver, ".job-details-jobs-unified-top-card__company-name"))
+    location = (_safe_text(driver, ".job-details-jobs-unified-top-card__bullet")
+                or _safe_text(driver, ".jobs-unified-top-card__bullet"))
+    description = (_safe_text(driver, "#job-details")
+                   or _safe_text(driver, ".jobs-description-content")
+                   or _safe_text(driver, ".jobs-description"))
+
+    easy_apply = False
+    try:
+        btn = driver.find_element(By.CSS_SELECTOR, "button.jobs-apply-button")
+        easy_apply = "easy apply" in btn.text.lower()
+    except (NoSuchElementException, StaleElementReferenceException):
+        easy_apply = False
+
+    remote_type = "REMOTE" if "remote" in (location + " " + description[:400]).lower() else "UNKNOWN"
+    return {
+        "url": url,
+        "title": title,
+        "company": company,
+        "location": location,
+        "description": description,
+        "remote_type": remote_type,
+        "easy_apply": easy_apply,
+    }
+
+
+def _capture_evidence(driver, source_id: str) -> str:
+    os.makedirs(EVIDENCE_DIR, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(EVIDENCE_DIR, f"{PORTAL}_{source_id}_{ts}.png")
+    try:
+        driver.save_screenshot(path)
+        return path
+    except WebDriverException:
+        return ""
+
+
+def _confirmation_text(driver) -> str:
+    """Return confirmation text if a submission confirmation is present, else ''."""
+    selectors = [
+        "div.artdeco-modal__content", "div.jpac-modal", "h2.jpac-modal-header",
+        "div.artdeco-inline-feedback--success", "div.jobs-post-apply",
+    ]
+    for sel in selectors:
+        for el in driver.find_elements(By.CSS_SELECTOR, sel):
+            try:
+                txt = el.text.strip().lower()
+            except StaleElementReferenceException:
+                continue
+            if any(p in txt for p in CONFIRM_PHRASES):
+                return el.text.strip()
+    # Fallback: scan visible body for a confirmation phrase.
+    try:
+        body = driver.find_element(By.TAG_NAME, "body").text.lower()
+        for p in CONFIRM_PHRASES:
+            if p in body:
+                return p
+    except (NoSuchElementException, StaleElementReferenceException):
+        pass
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Easy Apply form auto-fill
+# ---------------------------------------------------------------------------
+
+# Answers loaded from environment — never hardcoded in source.
+_PROFILE = {
+    "name":               os.getenv("APPLICANT_NAME", ""),
+    "phone":              os.getenv("APPLICANT_PHONE", ""),
+    "location":           os.getenv("APPLICANT_LOCATION", ""),
+    "city":               os.getenv("APPLICANT_CITY", ""),
+    "country":            os.getenv("APPLICANT_COUNTRY", "India"),
+    "experience_years":   os.getenv("APPLICANT_EXPERIENCE_YEARS", "5"),
+    "current_ctc":        os.getenv("APPLICANT_CURRENT_CTC", ""),
+    "expected_ctc":       os.getenv("APPLICANT_EXPECTED_CTC", ""),
+    "notice_period":      os.getenv("APPLICANT_NOTICE_PERIOD", "30"),
+    "notice_period_text": os.getenv("APPLICANT_NOTICE_PERIOD_TEXT", "30 days"),
+    "willing_to_relocate":    os.getenv("APPLICANT_WILLING_TO_RELOCATE", "Yes"),
+    "authorized_to_work":     os.getenv("APPLICANT_AUTHORIZED_TO_WORK", "Yes"),
+    "requires_sponsorship":   os.getenv("APPLICANT_REQUIRES_SPONSORSHIP", "No"),
+}
+
+# Maps lowercase label fragments → answer to fill
+_LABEL_ANSWERS = [
+    # Phone / contact
+    (["phone", "mobile", "contact number"], _PROFILE["phone"]),
+    # Location / city
+    (["city", "current city", "current location", "location"], _PROFILE["city"]),
+    (["country"], _PROFILE["country"]),
+    # Experience
+    (["years of experience", "total experience", "experience (in years)",
+      "how many years", "years exp"], _PROFILE["experience_years"]),
+    # CTC / salary
+    (["current ctc", "current salary", "ctc (in lpa)", "current annual"],
+     _PROFILE["current_ctc"]),
+    (["expected ctc", "expected salary", "ectc", "desired salary", "expected annual"],
+     _PROFILE["expected_ctc"]),
+    # Notice period
+    (["notice period", "notice (in days)", "notice (days)"],
+     _PROFILE["notice_period"]),
+    # Relocation / sponsorship
+    (["willing to relocate", "open to relocation"], _PROFILE["willing_to_relocate"]),
+    (["visa sponsorship", "require sponsorship", "need sponsorship"],
+     _PROFILE["requires_sponsorship"]),
+    (["work authorization", "authorized to work", "legally authorized"],
+     _PROFILE["authorized_to_work"]),
+]
+
+# Radio / dropdown yes-no mapping
+_YES_NO_LABELS = {
+    "yes": ["yes", "true", "1"],
+    "no": ["no", "false", "0"],
+}
+
+
+def _answer_for_label(label_text):
+    """Return the configured answer for a given form-label text, or None."""
+    lt = label_text.lower().strip()
+    for keys, answer in _LABEL_ANSWERS:
+        if any(k in lt for k in keys):
+            return str(answer)
+    return None
+
+
+def _fill_text_field(field, value):
+    """Clear and fill a text/number input robustly."""
+    try:
+        field.click()
+        time.sleep(0.2)
+        field.clear()
+        # Select-all + delete as extra insurance
+        field.send_keys(Keys.CONTROL + "a")
+        field.send_keys(Keys.DELETE)
+        time.sleep(0.1)
+        for ch in str(value):
+            field.send_keys(ch)
+            time.sleep(0.03)
+    except (WebDriverException, StaleElementReferenceException):
+        pass
+
+
+def _fill_form_page(driver):
+    """
+    Auto-fill all visible form fields on the current Easy Apply step.
+    Handles text inputs, selects (dropdowns), and radio buttons.
+    Returns True if at least one field was filled.
+    """
+    filled = False
+    try:
+        # --- Text / number inputs ---
+        for field in driver.find_elements(By.CSS_SELECTOR,
+                "input[type='text'], input[type='number'], input[type='tel']"):
+            if not field.is_displayed() or not field.is_enabled():
+                continue
+            # Try to find associated label
+            label_text = ""
+            fid = field.get_attribute("id")
+            if fid:
+                try:
+                    lbl = driver.find_element(By.CSS_SELECTOR, f"label[for='{fid}']")
+                    label_text = lbl.text
+                except NoSuchElementException:
+                    pass
+            if not label_text:
+                # Try aria-label or placeholder
+                label_text = (field.get_attribute("aria-label") or
+                              field.get_attribute("placeholder") or "")
+
+            # Don't overwrite the name field (LinkedIn pre-fills it from profile)
+            if any(k in label_text.lower() for k in ["first name", "last name",
+                                                       "full name", "your name"]):
+                continue
+
+            answer = _answer_for_label(label_text)
+            if answer and answer.strip():
+                current = field.get_attribute("value") or ""
+                if not current.strip():  # only fill if blank
+                    _fill_text_field(field, answer)
+                    filled = True
+
+        # --- Select / dropdown ---
+        for sel in driver.find_elements(By.TAG_NAME, "select"):
+            if not sel.is_displayed() or not sel.is_enabled():
+                continue
+            label_text = ""
+            sid = sel.get_attribute("id")
+            if sid:
+                try:
+                    lbl = driver.find_element(By.CSS_SELECTOR, f"label[for='{sid}']")
+                    label_text = lbl.text
+                except NoSuchElementException:
+                    pass
+            if not label_text:
+                label_text = sel.get_attribute("aria-label") or ""
+
+            answer = _answer_for_label(label_text)
+            if not answer:
+                continue
+            # Try to select matching option
+            try:
+                s = SeleniumSelect(sel)
+                answer_lower = answer.lower()
+                for opt in s.options:
+                    if answer_lower in opt.text.lower():
+                        s.select_by_visible_text(opt.text)
+                        filled = True
+                        break
+            except (WebDriverException, StaleElementReferenceException):
+                pass
+
+        # --- Radio buttons (Yes/No style) ---
+        for radio in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']"):
+            if not radio.is_displayed():
+                continue
+            label_text = ""
+            rid = radio.get_attribute("id")
+            if rid:
+                try:
+                    lbl = driver.find_element(By.CSS_SELECTOR, f"label[for='{rid}']")
+                    label_text = lbl.text
+                except NoSuchElementException:
+                    pass
+            if not label_text:
+                label_text = radio.get_attribute("aria-label") or radio.get_attribute("value") or ""
+
+            answer = _answer_for_label(label_text)
+            if not answer:
+                continue
+            # Check if this radio option matches the answer
+            radio_value = (radio.get_attribute("value") or "").lower()
+            answer_lower = answer.lower()
+            if answer_lower in radio_value or radio_value in answer_lower:
+                try:
+                    if not radio.is_selected():
+                        radio.click()
+                        filled = True
+                        time.sleep(0.2)
+                except (WebDriverException, StaleElementReferenceException):
+                    pass
+
+    except Exception as e:  # noqa: BLE001
+        logger.debug("_fill_form_page error (non-fatal): %s", e)
+
+    return filled
+
+
+def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
+    """Return (status, confirmation_text, evidence_path).
+
+    status is one of SUBMITTED / UNKNOWN / FAILED.
+    SUBMITTED is returned ONLY when confirmation text is verified.
+    """
+    source_id = job_detail["source_job_id"]
+    try:
+        driver.get(job_detail["canonical_url"] or job_detail["url"])
+        wait = WebDriverWait(driver, 12)
+        btn = wait.until(EC.element_to_be_clickable(
+            (By.CSS_SELECTOR, "button.jobs-apply-button")
+        ))
+        if "easy apply" not in btn.text.lower():
+            return "FAILED", "", None  # external apply — do not attempt
+        btn.click()
+        time.sleep(2)
+
+        cv_uploaded = False
+        for step in range(10):  # increased from 6 — some forms have many steps
+            # Upload CV only into the resume file input, once.
+            if not cv_uploaded and cv_path and os.path.exists(cv_path):
+                for fi in driver.find_elements(By.CSS_SELECTOR, "input[type='file']"):
+                    try:
+                        fi.send_keys(cv_path)
+                        cv_uploaded = True
+                        time.sleep(1)
+                        break
+                    except (WebDriverException, StaleElementReferenceException):
+                        continue
+
+            # Auto-fill form fields on every step (location, experience, CTC, etc.)
+            _fill_form_page(driver)
+            time.sleep(0.5)
+
+            submit_btns = driver.find_elements(
+                By.XPATH,
+                "//button[contains(@aria-label,'Submit application') or "
+                "normalize-space(.)='Submit application']",
+            )
+            if submit_btns:
+                try:
+                    submit_btns[0].click()
+                except (ElementClickInterceptedException, StaleElementReferenceException):
+                    time.sleep(1)
+                    continue
+                time.sleep(2.5)
+                conf = _confirmation_text(driver)
+                evidence = _capture_evidence(driver, source_id)
+                if conf:
+                    logger.info("✅ LinkedIn submitted: %s @ %s",
+                                job_detail["title"], job_detail["company"])
+                    return "SUBMITTED", conf, evidence
+                logger.warning("⚠️ LinkedIn: submit clicked but no confirmation -> UNKNOWN")
+                return "UNKNOWN", "", evidence
+
+            next_btns = driver.find_elements(
+                By.XPATH,
+                "//button[contains(@aria-label,'Continue to next step') or "
+                "normalize-space(.)='Next']",
+            )
+            if next_btns:
+                try:
+                    next_btns[0].click()
+                    time.sleep(1.5)
+                    continue
+                except (ElementClickInterceptedException, StaleElementReferenceException):
+                    break
+
+            review_btns = driver.find_elements(
+                By.XPATH, "//button[contains(@aria-label,'Review') or normalize-space(.)='Review']"
+            )
+            if review_btns:
+                try:
+                    review_btns[0].click()
+                    time.sleep(1.5)
+                    continue
+                except (ElementClickInterceptedException, StaleElementReferenceException):
+                    break
+            break
+
+        # Could not complete — dismiss modal, report UNKNOWN (form state unclear).
+        evidence = _capture_evidence(driver, source_id)
+        for dm in driver.find_elements(By.CSS_SELECTOR, "button[aria-label='Dismiss']"):
+            try:
+                dm.click()
+                time.sleep(0.5)
+                for discard in driver.find_elements(
+                        By.XPATH, "//button[normalize-space(.)='Discard']"):
+                    discard.click()
+                    break
+            except (WebDriverException, StaleElementReferenceException):
+                pass
+            break
+        logger.warning("⚠️ LinkedIn: form incomplete for %s -> UNKNOWN", job_detail["title"])
+        return "UNKNOWN", "", evidence
+
+    except PortalBlocked:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.warning("LinkedIn easy-apply error for %s: %s", job_detail.get("url"), e)
+        return "FAILED", "", None
+
+
+def run(email: str, password: str, cv_path: str, max_apply: int = 20,
+        min_score: float = AUTO_APPLY_MIN, headless: bool = False,
+        run_id: str = None, dry_run: bool = False,
+        daily_portal_max: int = 20, daily_total_max: int = 30):
+    """Main LinkedIn run. Returns (found, applied, errors)."""
+    driver = build_driver(headless=headless)
+    limiter = RateLimiter(PORTAL)
+    found, applied, errors, duplicates = 0, 0, 0, 0
+
+    try:
+        if not login(driver, email, password):
+            store.update_portal_health(PORTAL, login_status="FAILED", inc_error=1)
+            logger.error("❌ LinkedIn: aborting run — login not verified.")
+            return 0, 0, 1
+        store.update_portal_health(PORTAL, login_status="OK")
+
+        for config in SEARCH_CONFIGS:
+            try:
+                # Use card-based scraping: extract title/company/location from search page
+                # No detail page visits during search — only visit for Easy Apply jobs
+                limiter.wait()
+                query = config["query"] if isinstance(config, dict) else config
+                location = config.get("location", "remote") if isinstance(config, dict) else "remote"
+                f_wt = config.get("f_WT", "2") if isinstance(config, dict) else "2"
+                search_url = (
+                    f"{BASE_URL}/jobs/search/?keywords={query.replace(' ', '%20')}"
+                    f"&location={location.replace(' ', '%20')}"
+                    f"&f_AL=true&f_WT={f_wt}&f_TPR=r604800&sortBy=DD"
+                )
+                driver.get(search_url)
+                try:
+                    WebDriverWait(driver, 12).until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR,
+                            "li.job-card-container, li.jobs-search-results__list-item, "
+                            "a.job-card-container__link, a.job-card-list__title"))
+                    )
+                except TimeoutException:
+                    if limiter.check_response_text(driver.page_source[:5000]):
+                        raise PortalBlocked("LinkedIn bot wall on search")
+                    logger.info("  LinkedIn: no cards for '%s'", query)
+                    continue
+                for _ in range(3):
+                    driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                    time.sleep(1.5)
+                cards = scrape_job_cards(driver)
+            except (PortalBlocked, RateLimitExceeded) as e:
+                logger.warning("LinkedIn stopping (%s)", e)
+                store.update_portal_health(PORTAL, login_status="THROTTLED", inc_error=1)
+                break
+            logger.info("  LinkedIn: %d listings for '%s'", len(cards), query)
+
+            for card in cards:
+                url = card["url"]
+                source_id = extract_source_job_id(url, PORTAL)
+                canonical = normalize_url(url)
+
+                # Dedup BEFORE scraping detail.
+                if store.job_exists(PORTAL, source_id) or store.find_job_by_canonical(canonical):
+                    duplicates += 1
+                    continue
+
+                # Use card data — only load detail page if job scores well AND is Easy Apply
+                detail = card  # has title, company, location, easy_apply, description=""
+
+                job_hash = compute_job_hash(PORTAL, detail["company"], detail["title"])
+                dup, reason, existing = is_duplicate(
+                    store, PORTAL, source_id, canonical, job_hash
+                )
+                if dup:
+                    duplicates += 1
+                    continue
+
+                # Quick score using title + location (no detail page yet)
+                result = score_job(detail["title"], detail["description"], detail["location"])
+
+                # Only load detail page for Easy Apply jobs that score above REVIEW threshold
+                from utils.scorer import REVIEW_MIN
+                if detail["easy_apply"] and result["total"] >= REVIEW_MIN and not dry_run:
+                    try:
+                        full_detail = scrape_job_details(driver, url, limiter)
+                        if full_detail and full_detail.get("description"):
+                            detail.update(full_detail)
+                            result = score_job(detail["title"], detail["description"], detail["location"])
+                    except (PortalBlocked, RateLimitExceeded) as e:
+                        logger.warning("LinkedIn stopping on detail (%s)", e)
+                        break
+                method = "EASY_APPLY" if detail["easy_apply"] else "EXTERNAL"
+                job_id = store.upsert_job({
+                    "portal": PORTAL,
+                    "source_job_id": source_id,
+                    "canonical_url": canonical,
+                    "company": detail["company"],
+                    "title": detail["title"],
+                    "location": detail["location"],
+                    "remote_type": detail["remote_type"],
+                    "description": detail["description"][:5000],
+                    "skills": result["skills"],
+                    "job_hash": job_hash,
+                    "application_method": method,
+                    "match_score": result["total"],
+                    "automation_fit": result["automation_fit"],
+                    "network_security_fit": result["network_security_fit"],
+                    "match_reasons": result["match_reasons"],
+                    "rejection_reasons": result["rejection_reasons"],
+                    "eligibility_status": result["eligibility"],
+                    "application_status": "NOT_STARTED",
+                })
+                found += 1
+
+                # Only AUTO_APPLY when eligible, easy-apply, above threshold.
+                if (result["decision"] != "AUTO_APPLY" or result["total"] < min_score
+                        or not detail["easy_apply"]):
+                    continue
+
+                # Never apply twice.
+                if already_applied(store, job_id):
+                    duplicates += 1
+                    continue
+
+                # Daily + per-run caps.
+                if applied >= max_apply:
+                    logger.info("LinkedIn: per-run cap reached.")
+                    break
+                if store.daily_limit_reached(PORTAL, daily_portal_max, daily_total_max):
+                    logger.info("LinkedIn: daily limit reached.")
+                    break
+
+                if dry_run:
+                    logger.info("DRY RUN: would apply to %s @ %s (score %d)",
+                                detail["title"], detail["company"], result["total"])
+                    applied += 1
+                    continue
+
+                detail["source_job_id"] = source_id
+                detail["canonical_url"] = canonical
+                store.update_job_application_state(
+                    job_id, application_status="IN_PROGRESS",
+                    application_attempted_at=store.utcnow_iso(),
+                )
+                status, conf, evidence = attempt_easy_apply(driver, detail, cv_path)
+
+                if status == "SUBMITTED":
+                    store.record_application(
+                        job_id, PORTAL, "SUBMITTED", run_id=run_id,
+                        submitted_at=store.utcnow_iso(), evidence_path=evidence,
+                        confirmation_text=conf,
+                    )
+                    store.update_job_application_state(
+                        job_id, application_status="SUBMITTED",
+                        application_submitted_at=store.utcnow_iso(),
+                        verification_status="VERIFIED",
+                    )
+                    store.increment_daily(PORTAL)
+                    applied += 1
+                else:
+                    store.record_application(
+                        job_id, PORTAL, status, run_id=run_id,
+                        evidence_path=evidence,
+                        error=None if status == "UNKNOWN" else "apply failed",
+                    )
+                    store.update_job_application_state(
+                        job_id, application_status=status,
+                        verification_status="UNVERIFIED" if status == "UNKNOWN" else "FAILED",
+                        last_error=None if status == "UNKNOWN" else "apply failed",
+                    )
+
+                time.sleep(random.uniform(3, 7))
+
+            if applied >= max_apply:
+                break
+
+    except Exception as e:  # noqa: BLE001
+        errors += 1
+        logger.error("LinkedIn run error: %s", e)
+        store.update_portal_health(PORTAL, inc_error=1)
+    finally:
+        try:
+            driver.quit()
+        except WebDriverException:
+            pass
+        logger.info("LinkedIn done — found:%d applied:%d dups:%d", found, applied, duplicates)
+
+    return found, applied, errors

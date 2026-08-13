@@ -1,0 +1,57 @@
+{
+  "personal": {
+    "name": "Bismoy Maharana",
+    "email": "bismoymaharana95@gmail.com",
+    "phone": "+91-9040966279",
+    "location": "Bengaluru, India",
+    "linkedin": "https://linkedin.com/in/bismoy-maharana-65634a266",
+    "github": "https://github.com/BismoyM",
+    "cv_path": "/Users/bismoy.maharana/Downloads/Bismoy_MaharanaSDET.pdf"
+  },
+  "job_search": {
+    "titles": [
+      "SDET",
+      "Software Development Engineer in Test",
+      "QA Automation Engineer",
+      "Test Automation Engineer",
+      "Senior SDET",
+      "QA Engineer Networking",
+      "Security QA Engineer",
+      "Network Test Automation Engineer",
+      "Python Test Engineer"
+    ],
+    "locations": ["Remote", "Anywhere", "India", "USA", "UK", "Europe", "Singapore"],
+    "remote_only": false,
+    "experience_years": 5,
+    "keywords_must": [
+      "Python", "pytest", "automation", "Selenium", "QA", "SDET", "test"
+    ],
+    "keywords_nice": [
+      "PyATS", "networking", "security", "NDR", "Robot Framework",
+      "CI/CD", "Jenkins", "Docker", "REST API", "Agile"
+    ],
+    "keywords_exclude": [
+      "internship", "intern", "fresher", "0-1 year", "0 years"
+    ],
+    "min_relevance_score": 40
+  },
+  "portals": {
+    "linkedin": {
+      "enabled": true,
+      "easy_apply_only": true,
+      "max_apply_per_run": 20
+    },
+    "naukri": {
+      "enabled": true,
+      "max_apply_per_run": 10
+    },
+    "indeed": {
+      "enabled": true,
+      "max_apply_per_run": 10
+    }
+  },
+  "schedule": {
+    "interval_hours": 6,
+    "max_applications_per_day": 30
+  }
+}

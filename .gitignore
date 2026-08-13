@@ -1,0 +1,13 @@
+config/.env
+db/jobs.db
+db/jobs.db.bak
+logs/
+logs/evidence/
+chrome_profiles/
+__pycache__/
+*.pyc
+.DS_Store
+.pytest_cache/
+tests/.artifacts/
+db/*.db-shm
+db/*.db-wal
