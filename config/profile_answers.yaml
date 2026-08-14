@@ -1,0 +1,24 @@
+# Safe auto-fill answers derived from CV (Bismoy Maharana, SDET).
+# Only non-sensitive, self-evident facts are auto-filled. Anything that could
+# affect negotiation, legal status, or privacy is forced to MANUAL_REVIEW below
+# and MUST NOT be invented by the agent.
+name: "Bismoy Maharana"
+email: "bismoymaharana95@gmail.com"   # verified from config/profile.json
+phone: "+91-9040966279"               # applicant's own number (from config/profile.json)
+current_location: "Bengaluru, Karnataka, India"
+total_experience_years: 5
+notice_period_days: 30
+willing_to_relocate: true
+remote_preferred: true
+linkedin_url: "https://linkedin.com/in/bismoy-maharana-65634a266"
+github_url: "https://github.com/BismoyM"
+portfolio_url: ""
+
+# These MUST stay as MANUAL_REVIEW — never invent them.
+manual_review_fields:
+  - current_ctc
+  - expected_ctc
+  - visa_status
+  - work_authorization
+  - sponsorship_required
+  - demographic_information

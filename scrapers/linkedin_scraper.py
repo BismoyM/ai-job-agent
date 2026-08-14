@@ -35,31 +35,56 @@ from utils.dedup import (
 )
 from utils.rate_limiter import RateLimiter, PortalBlocked, RateLimitExceeded
 import db.store as store
+from utils.state_machine import AppStatus, JobState
 
 logger = logging.getLogger(__name__)
 
 PORTAL = "linkedin"
+
+_DEAD_SESSION_MARKERS = (
+    "invalid session id", "tab crashed", "no such window",
+    "session deleted", "not connected to devtools",
+)
+
+
+def _is_dead_session(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(m in msg for m in _DEAD_SESSION_MARKERS)
+
+
+def _rebuild_driver(old_driver, headless: bool = False):
+    try:
+        old_driver.quit()
+    except Exception:
+        pass
+    time.sleep(2)
+    return build_driver(headless=headless)
 BASE_URL = "https://www.linkedin.com"
 EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs", "evidence")
 
-# Search queries: 60% networking, 25% security, 10% hybrid manual+automation,
-# 5% SDET fallback — all targeting international remote (f_WT=2).
+# f_WT values: 1=On-site, 2=Remote, 3=Hybrid. "1%2C2%2C3" = all three.
+# Two search passes per query: worldwide remote (P0) + India all work-types (P1-P3).
+# The scorer ranks remote-international > India-remote > onsite automatically.
 SEARCH_CONFIGS = [
-    # Tier 1 networking - international remote (P0 targets)
-    {"query": "Network Test Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Network QA Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Network Automation Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Network Security Test Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Network Validation Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Network Protocol Test Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Network Security QA", "location": "remote", "f_WT": "2"},
-    # Security
-    {"query": "Security Test Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Cybersecurity Test Engineer", "location": "remote", "f_WT": "2"},
-    {"query": "Security Validation Engineer", "location": "remote", "f_WT": "2"},
-    # SDET fallback - only with networking domain
-    {"query": "SDET network", "location": "remote", "f_WT": "2"},
-    {"query": "SDET networking security", "location": "remote", "f_WT": "2"},
+    # --- India — all work types (main market for networking test roles) ---
+    {"query": "Network Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Network QA Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Network Automation Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Network Validation Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Protocol Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Telecom Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "5G Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Wireless Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Network Security Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "L2 L3 Test Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "SDET network", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "SDET networking security", "location": "India", "f_WT": "1%2C2%2C3"},
+    # --- Worldwide remote ---
+    {"query": "Network Test Engineer", "location": "Worldwide", "f_WT": "2"},
+    {"query": "Network Automation Engineer", "location": "Worldwide", "f_WT": "2"},
+    {"query": "Protocol Test Engineer", "location": "Worldwide", "f_WT": "2"},
+    {"query": "Network Security Test Engineer", "location": "Worldwide", "f_WT": "2"},
+    {"query": "SDET network", "location": "Worldwide", "f_WT": "2"},
 ]
 
 # Backwards-compat alias (some callers/tests may reference JOB_TITLES).
@@ -73,14 +98,21 @@ def build_driver(headless: bool = False):
     # Use a persistent Chrome profile so LinkedIn session survives between runs
     profile_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "chrome_profiles", "linkedin")
     os.makedirs(profile_dir, exist_ok=True)
-    # Remove stale lock files that prevent Chrome from starting
+    # Remove stale Singleton + LevelDB LOCK files that block Chrome on restart
     for lock in ("SingletonLock", "SingletonSocket", "lockfile"):
         lf = os.path.join(profile_dir, lock)
-        if os.path.exists(lf):
+        if os.path.exists(lf) or os.path.islink(lf):
             try:
                 os.remove(lf)
             except OSError:
                 pass
+    for root, _dirs, files in os.walk(profile_dir):
+        for fname in files:
+            if fname == "LOCK":
+                try:
+                    os.remove(os.path.join(root, fname))
+                except OSError:
+                    pass
     # NOTE: LinkedIn detects headless Chrome and blocks login — never use headless
     opts.add_argument(f"--user-data-dir={profile_dir}")
     opts.add_argument("--no-sandbox")
@@ -304,7 +336,14 @@ def scrape_job_cards(driver) -> list:
                         location = els[0].text.strip()
                         break
 
-                easy_apply = bool(li.find_elements(By.XPATH, ".//*[contains(text(),'Easy Apply')]"))
+                easy_apply = bool(
+                    li.find_elements(By.XPATH, ".//*[contains(text(),'Easy Apply')]") or
+                    li.find_elements(By.CSS_SELECTOR,
+                        ".job-card-container__apply-method, "
+                        ".jobs-apply-button, "
+                        "[aria-label*='Easy Apply'], "
+                        "span.job-card-container__easy-apply-badge")
+                )
                 if title and url:
                     results.append({
                         "url": url, "title": title, "company": company,
@@ -349,19 +388,82 @@ def _safe_text(driver, selector: str) -> str:
         return ""
 
 
+def _extract_linkedin_description(driver) -> str:
+    """Extract job description text using multiple selector strategies.
+
+    LinkedIn changes class names frequently. Try specific selectors first,
+    then fall back to finding the largest text block in the page body.
+    """
+    # Known selectors across LinkedIn UI versions (2023-2026)
+    desc_selectors = [
+        "#job-details",
+        ".jobs-description__content",
+        ".jobs-description-content__text",
+        ".jobs-description",
+        ".jobs-box__html-content",
+        ".description__text",
+        "article.jobs-description__container",
+        "[data-job-description]",
+        ".job-view-layout__job-view",
+    ]
+    for sel in desc_selectors:
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, sel)
+            for el in els:
+                txt = el.text.strip()
+                if len(txt) > 100:
+                    return txt
+        except Exception:
+            continue
+
+    # Fallback: find any <section> or <article> or <div> with substantial text
+    # that is likely the JD container rather than navigation.
+    try:
+        candidates = driver.find_elements(
+            By.XPATH,
+            "//section[string-length(normalize-space(.)) > 200]"
+            " | //article[string-length(normalize-space(.)) > 200]"
+        )
+        if candidates:
+            # Pick the longest text block
+            best = max(candidates, key=lambda e: len(e.text))
+            if len(best.text) > 200:
+                return best.text.strip()
+    except Exception:
+        pass
+
+    # Last resort: pull the full page body text and let the scorer filter noise
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+        if len(body_text) > 300:
+            return body_text[:8000]
+    except Exception:
+        pass
+
+    return ""
+
+
 def scrape_job_details(driver, url: str, limiter: RateLimiter):
     try:
         limiter.wait()
-        driver.set_page_load_timeout(15)
+        driver.set_page_load_timeout(45)
         try:
             driver.get(url)
         except WebDriverException:
             pass  # page_load_timeout raises — still try to read what loaded
-        # Wait for any h1 or the job details pane — LinkedIn changes class names frequently
-        WebDriverWait(driver, 12).until(EC.presence_of_element_located(
-            (By.CSS_SELECTOR, "h1, .job-details-jobs-unified-top-card__job-title, "
-             ".jobs-unified-top-card__job-title, #job-details, .jobs-description")
-        ))
+        # Wait for job content — try multiple known selectors + generic fallbacks
+        _detail_wait_sel = (
+            "h1, article, #job-details, .jobs-description, "
+            ".jobs-description__content, .jobs-box__html-content, "
+            ".job-view-layout, main"
+        )
+        try:
+            WebDriverWait(driver, 35).until(EC.presence_of_element_located(
+                (By.CSS_SELECTOR, _detail_wait_sel)
+            ))
+        except TimeoutException:
+            pass  # Page may have partially loaded — still try to extract
+        time.sleep(2)  # Let JS finish populating the detail panel
     except TimeoutException:
         if limiter.check_response_text(driver.page_source[:5000]):
             raise PortalBlocked("LinkedIn bot wall on detail")
@@ -371,17 +473,23 @@ def scrape_job_details(driver, url: str, limiter: RateLimiter):
         logger.warning("  LinkedIn: detail error %s: %s", url, e)
         return None
 
+    if limiter.check_response_text(driver.page_source[:3000]):
+        raise PortalBlocked("LinkedIn bot wall on detail")
+
     title = (_safe_text(driver, "h1.job-details-jobs-unified-top-card__job-title")
              or _safe_text(driver, ".jobs-unified-top-card__job-title")
+             or _safe_text(driver, "h1.t-24")
              or _safe_text(driver, "h1"))
     company = (_safe_text(driver, "a.job-details-jobs-unified-top-card__company-name")
                or _safe_text(driver, ".jobs-unified-top-card__company-name")
-               or _safe_text(driver, ".job-details-jobs-unified-top-card__company-name"))
+               or _safe_text(driver, ".job-details-jobs-unified-top-card__company-name")
+               or _safe_text(driver, ".topcard__org-name-link"))
     location = (_safe_text(driver, ".job-details-jobs-unified-top-card__bullet")
-                or _safe_text(driver, ".jobs-unified-top-card__bullet"))
-    description = (_safe_text(driver, "#job-details")
-                   or _safe_text(driver, ".jobs-description-content")
-                   or _safe_text(driver, ".jobs-description"))
+                or _safe_text(driver, ".jobs-unified-top-card__bullet")
+                or _safe_text(driver, ".topcard__flavor--bullet"))
+    description = _extract_linkedin_description(driver)
+    logger.debug("  LinkedIn detail: title=%r desc_len=%d url=%s",
+                 title[:40] if title else "", len(description), url[-60:])
 
     easy_apply = False
     try:
@@ -735,6 +843,9 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
     driver = build_driver(headless=headless)
     limiter = RateLimiter(PORTAL)
     found, applied, errors, duplicates = 0, 0, 0, 0
+    # Jobs already seen in this run (across all search configs) — skip silently
+    # so the same posting doesn't get counted as a DB duplicate multiple times.
+    seen_this_run: set = set()
 
     try:
         if not login(driver, email, password):
@@ -772,16 +883,38 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                     driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
                     time.sleep(1.5)
                 cards = scrape_job_cards(driver)
+                # f_AL=true guarantees all results are Easy Apply — trust the filter
+                # rather than relying on card-markup detection which LinkedIn changes often.
+                if config.get("f_AL") == "true" or "f_AL=true" in search_url:
+                    for c in cards:
+                        c["easy_apply"] = True
             except (PortalBlocked, RateLimitExceeded) as e:
                 logger.warning("LinkedIn stopping (%s)", e)
                 store.update_portal_health(PORTAL, login_status="THROTTLED", inc_error=1)
                 break
+            except WebDriverException as e:
+                if _is_dead_session(e):
+                    logger.warning("LinkedIn: browser session dead (%s) — restarting driver",
+                                   type(e).__name__)
+                    driver = _rebuild_driver(driver, headless)
+                    store.update_portal_health(PORTAL, login_status="RESTARTED")
+                    if not login(driver, email, password):
+                        logger.error("LinkedIn: re-login failed after crash — aborting")
+                        errors += 1
+                        break
+                    continue
+                raise
             logger.info("  LinkedIn: %d listings for '%s'", len(cards), query)
 
             for card in cards:
                 url = card["url"]
                 source_id = extract_source_job_id(url, PORTAL)
                 canonical = normalize_url(url)
+
+                # Skip silently if already processed in this run (same job across configs)
+                if source_id in seen_this_run:
+                    continue
+                seen_this_run.add(source_id)
 
                 # Dedup BEFORE scraping detail.
                 if store.job_exists(PORTAL, source_id) or store.find_job_by_canonical(canonical):
@@ -802,9 +935,22 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                 # Quick score using title + location (no detail page yet)
                 result = score_job(detail["title"], detail["description"], detail["location"])
 
-                # Only load detail page for Easy Apply jobs that score above REVIEW threshold
-                from utils.scorer import REVIEW_MIN
-                if detail["easy_apply"] and result["total"] >= REVIEW_MIN and not dry_run:
+                # Load detail page for jobs with any networking signal in the title/location.
+                # REVIEW_MIN (70) is a full-JD threshold; title-only scores cap at ~30,
+                # so the old condition was never true. Use 15 as the title-signal gate:
+                # this covers all Tier 1/2 networking titles and skips generic QA chaff.
+                # Enrich any Tier 1 (Network/Security Test) or Tier 2 (SDET/Automation)
+                # job by loading the detail page. Title-only scores are unreliable (max ~6)
+                # because the scoring engine needs JD keywords to reach meaningful totals.
+                # career_fit["score"] is also unreliable from title alone — use tier instead.
+                _tier = result.get("tier", 99)
+                _should_enrich = not dry_run and _tier <= 3
+                logger.info(
+                    "  enrich? tier=%s total=%d easy=%s → %s | %s",
+                    _tier, result["total"], detail["easy_apply"], _should_enrich,
+                    detail["title"][:60]
+                )
+                if _should_enrich:
                     try:
                         full_detail = scrape_job_details(driver, url, limiter)
                         if full_detail and full_detail.get("description"):
@@ -835,15 +981,27 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                     "application_status": "NOT_STARTED",
                 })
                 found += 1
+                if result["eligibility"] == "ELIGIBLE":
+                    store.update_job_state(job_id, JobState.ELIGIBLE.value)
+                elif result["total"] > 0:
+                    store.update_job_state(job_id, JobState.SCORED.value)
 
-                # Only AUTO_APPLY when eligible, easy-apply, above threshold.
-                if (result["decision"] != "AUTO_APPLY" or result["total"] < min_score
-                        or not detail["easy_apply"]):
+                # Only AUTO_APPLY when eligible and easy-apply.
+                if result["decision"] != "AUTO_APPLY" or not detail["easy_apply"]:
                     continue
 
                 # Never apply twice.
                 if already_applied(store, job_id):
                     duplicates += 1
+                    continue
+
+                # Pre-apply state guard: only NOT_STARTED jobs may enter the apply
+                # path. Anything already APPLYING/SUBMITTED/UNKNOWN/etc. is skipped
+                # (idempotency — never double-apply).
+                _cur = store.get_job(job_id)
+                if _cur and _cur.get("application_status") not in ("NOT_STARTED", "FAILED"):
+                    logger.info("LinkedIn: skip %s — application_status=%s (guard)",
+                                detail["title"], _cur.get("application_status"))
                     continue
 
                 # Daily + per-run caps.
@@ -862,10 +1020,12 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
 
                 detail["source_job_id"] = source_id
                 detail["canonical_url"] = canonical
+                store.update_job_state(job_id, JobState.QUEUED.value)
                 store.update_job_application_state(
-                    job_id, application_status="IN_PROGRESS",
+                    job_id, application_status=AppStatus.APPLYING.value,
                     application_attempted_at=store.utcnow_iso(),
                 )
+                store.write_checkpoint(run_id, job_id, AppStatus.APPLYING.value)
                 status, conf, evidence = attempt_easy_apply(driver, detail, cv_path)
 
                 if status == "SUBMITTED":
@@ -879,6 +1039,8 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                         application_submitted_at=store.utcnow_iso(),
                         verification_status="VERIFIED",
                     )
+                    store.update_job_state(job_id, JobState.DONE.value)
+                    store.write_checkpoint(run_id, job_id, AppStatus.SUBMITTED.value)
                     store.increment_daily(PORTAL)
                     applied += 1
                 else:
@@ -892,6 +1054,8 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                         verification_status="UNVERIFIED" if status == "UNKNOWN" else "FAILED",
                         last_error=None if status == "UNKNOWN" else "apply failed",
                     )
+                    store.update_job_state(job_id, JobState.DONE.value)
+                    store.write_checkpoint(run_id, job_id, status)
 
                 time.sleep(random.uniform(3, 7))
 

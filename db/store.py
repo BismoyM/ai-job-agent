@@ -29,8 +29,10 @@ REMOTE_TYPES = ("REMOTE", "HYBRID", "ONSITE", "UNKNOWN")
 APPLICATION_METHODS = ("EASY_APPLY", "ONE_CLICK", "EXTERNAL", "SEARCH_ONLY")
 ELIGIBILITY_STATUSES = ("ELIGIBLE", "LOW_SCORE", "REVIEW", "HARD_REJECT")
 APPLICATION_STATUSES = (
-    "NOT_STARTED", "IN_PROGRESS", "SUBMITTED", "FAILED", "UNKNOWN", "MANUAL_REVIEW",
+    "NOT_STARTED", "IN_PROGRESS", "APPLYING", "SUBMITTED", "FAILED",
+    "UNKNOWN", "MANUAL_REVIEW",
 )
+JOB_STATES = ("DISCOVERED", "ENRICHED", "SCORED", "ELIGIBLE", "QUEUED", "DONE")
 VERIFICATION_STATUSES = ("VERIFIED", "UNVERIFIED", "FAILED", "NA")
 RUN_STATUSES = ("RUNNING", "COMPLETED", "PARTIAL", "FAILED")
 
@@ -192,6 +194,33 @@ def init_db():
             )
         """)
 
+        # --- Additive migration: job_state (pipeline stage) column ---
+        job_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "job_state" not in job_cols:
+            c.execute("ALTER TABLE jobs ADD COLUMN job_state TEXT DEFAULT 'DISCOVERED'")
+            # Backfill pipeline stage from existing status columns.
+            c.execute("UPDATE jobs SET job_state='DONE' "
+                      "WHERE application_status IN ('SUBMITTED','FAILED','MANUAL_REVIEW')")
+            c.execute("UPDATE jobs SET job_state='ELIGIBLE' "
+                      "WHERE eligibility_status='ELIGIBLE' AND job_state='DISCOVERED'")
+            c.execute("UPDATE jobs SET job_state='SCORED' "
+                      "WHERE match_score > 0 AND job_state='DISCOVERED'")
+
+        # --- Checkpoints table (crash-recovery / state trail) ---
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                job_id INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                attempt INTEGER DEFAULT 0,
+                error TEXT,
+                updated_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ckpt_run_job "
+                  "ON checkpoints(run_id, job_id)")
+
         conn.commit()
     finally:
         conn.close()
@@ -316,6 +345,18 @@ def get_job(job_id: int):
         conn.close()
 
 
+def find_job_by_source(portal: str, source_job_id: str):
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM jobs WHERE portal=? AND source_job_id=? LIMIT 1",
+            (portal, source_job_id)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
 def update_job_application_state(job_id: int, **fields):
     """Update mutable application-tracking columns on a job row."""
     allowed = {
@@ -335,9 +376,80 @@ def update_job_application_state(job_id: int, **fields):
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Applications (append-only)
-# ---------------------------------------------------------------------------
+def update_job_state(job_id: int, job_state: str):
+    """Update the pipeline-stage column (job_state) on a job row."""
+    if job_state not in JOB_STATES:
+        raise ValueError(f"Invalid job_state: {job_state}")
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE jobs SET job_state=? WHERE id=?", (job_state, job_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_app_status(job_id: int, app_status: str, error: str = None):
+    """Update the application-transaction status (and optional last_error)."""
+    if app_status not in APPLICATION_STATUSES:
+        raise ValueError(f"Invalid application status: {app_status}")
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE jobs SET application_status=?, last_error=? WHERE id=?",
+            (app_status, error, job_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_eligible_queued_jobs(portal: str):
+    """Return jobs eligible for auto-apply on a portal.
+
+    Criteria: ELIGIBLE, ONE_CLICK method, application NOT_STARTED. These are the
+    only jobs that ``state_machine.can_apply`` will approve.
+    """
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE portal=? AND eligibility_status='ELIGIBLE' "
+            "AND application_method='ONE_CLICK' AND application_status='NOT_STARTED' "
+            "ORDER BY match_score DESC",
+            (portal,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def write_checkpoint(run_id: str, job_id: int, state: str, attempt: int = 0,
+                     error: str = None) -> int:
+    """Append a checkpoint row for crash recovery / audit. Returns row id."""
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO checkpoints (run_id, job_id, state, attempt, error, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, job_id, state, attempt, error, utcnow_iso()),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_last_checkpoint(run_id: str, job_id: int):
+    """Return the most recent checkpoint for a (run_id, job_id), or None."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM checkpoints WHERE run_id=? AND job_id=? "
+            "ORDER BY id DESC LIMIT 1",
+            (run_id, job_id),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 def record_application(job_id: int, portal: str, status: str, run_id: str = None,
                        attempt_id: str = None, submitted_at: str = None,
                        evidence_path: str = None, confirmation_text: str = None,
