@@ -78,8 +78,16 @@ class FakeDriver:
         self.submitted = True
 
     def find_element(self, by, selector):
-        if "jobs-apply-button" in selector:
-            return FakeElement(self.apply_button_text)
+        # Match old CSS selector and new XPATH aria-label selector
+        if "jobs-apply-button" in selector or "easy apply to" in selector.lower() or "easy apply" in selector.lower():
+            btn_text = self.apply_button_text
+            is_easy = "easy apply" in btn_text.lower()
+            el = FakeElement(btn_text)
+            aria_val = f"Easy Apply to test job" if is_easy else ""
+            el.get_attribute = lambda attr: aria_val if attr == "aria-label" else ""
+            if not is_easy:
+                raise NoSuchElementException(selector)  # non-Easy-Apply = not found
+            return el
         if by == By.TAG_NAME and selector == "body":
             body = "Application submitted" if (self.submitted and self.confirm_after_submit) else "job details"
             return FakeElement(body)
@@ -91,6 +99,13 @@ class FakeDriver:
             return []
         if "submit application" in s:
             return [FakeElement("Submit application", on_click=self._submit_clicked)]
+        if "easy apply to" in s:
+            # Return Easy Apply button only if this driver simulates an Easy Apply job
+            if "easy apply" in self.apply_button_text.lower():
+                el = FakeElement(self.apply_button_text)
+                el.get_attribute = lambda attr: "Easy Apply to test job" if attr == "aria-label" else ""
+                return [el]
+            return []
         if "next" in s or "review" in s:
             return []
         if "dismiss" in s:

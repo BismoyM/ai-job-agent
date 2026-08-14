@@ -245,8 +245,9 @@ def search_jobs(driver, config, limiter: RateLimiter) -> list:
     limiter.wait()
     driver.get(search_url)
     try:
+        # LinkedIn changed CSS classes to obfuscated hashes — use href-based selector
         WebDriverWait(driver, 12).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "a.job-card-container__link, a.job-card-list__title"))
+            EC.presence_of_element_located((By.XPATH, "//a[contains(@href,'/jobs/view/')]"))
         )
     except TimeoutException:
         if limiter.check_response_text(driver.page_source[:5000]):
@@ -259,9 +260,7 @@ def search_jobs(driver, config, limiter: RateLimiter) -> list:
         time.sleep(1.5)
 
     links = []
-    cards = driver.find_elements(
-        By.CSS_SELECTOR, "a.job-card-container__link, a.job-card-list__title"
-    )
+    cards = driver.find_elements(By.XPATH, "//a[contains(@href,'/jobs/view/')]")
     for card in cards:
         try:
             href = card.get_attribute("href")
@@ -388,13 +387,20 @@ def _safe_text(driver, selector: str) -> str:
         return ""
 
 
+_BODY_NOISE_PHRASES = [
+    "sign in", "join now", "linkedin", "agree & join",
+    "try premium", "skip to main", "be an early applicant",
+]
+
+
 def _extract_linkedin_description(driver) -> str:
     """Extract job description text using multiple selector strategies.
 
     LinkedIn changes class names frequently. Try specific selectors first,
-    then fall back to finding the largest text block in the page body.
+    then fall back to pattern-based selectors, then XPath on sections, and
+    finally the body — but only if body text doesn't look like a nav/login page.
     """
-    # Known selectors across LinkedIn UI versions (2023-2026)
+    # Named selectors across LinkedIn UI versions (2023-2026)
     desc_selectors = [
         "#job-details",
         ".jobs-description__content",
@@ -416,26 +422,46 @@ def _extract_linkedin_description(driver) -> str:
         except Exception:
             continue
 
-    # Fallback: find any <section> or <article> or <div> with substantial text
-    # that is likely the JD container rather than navigation.
+    # Pattern-based selectors — match partial class names LinkedIn often rotates
+    pattern_selectors = [
+        "[class*='jobs-description']",
+        "[class*='show-more-less-html']",
+        "[class*='job-details']",
+        "[class*='description__text']",
+        "[class*='jobs-box']",
+    ]
+    for sel in pattern_selectors:
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, sel)
+            for el in els:
+                txt = el.text.strip()
+                if len(txt) > 100:
+                    return txt
+        except Exception:
+            continue
+
+    # XPath: find any section/article/div with substantial text (not nav)
     try:
         candidates = driver.find_elements(
             By.XPATH,
             "//section[string-length(normalize-space(.)) > 200]"
             " | //article[string-length(normalize-space(.)) > 200]"
+            " | //div[@class and string-length(normalize-space(.)) > 500"
+            "   and not(contains(@class,'nav')) and not(contains(@class,'header'))]"
         )
         if candidates:
-            # Pick the longest text block
             best = max(candidates, key=lambda e: len(e.text))
             if len(best.text) > 200:
                 return best.text.strip()
     except Exception:
         pass
 
-    # Last resort: pull the full page body text and let the scorer filter noise
+    # Last resort: full body — but skip if it looks like a login/nav page
     try:
         body_text = driver.find_element(By.TAG_NAME, "body").text
-        if len(body_text) > 300:
+        first300 = body_text[:300].lower()
+        is_noise = sum(1 for p in _BODY_NOISE_PHRASES if p in first300) >= 2
+        if len(body_text) > 300 and not is_noise:
             return body_text[:8000]
     except Exception:
         pass
@@ -476,25 +502,59 @@ def scrape_job_details(driver, url: str, limiter: RateLimiter):
     if limiter.check_response_text(driver.page_source[:3000]):
         raise PortalBlocked("LinkedIn bot wall on detail")
 
-    title = (_safe_text(driver, "h1.job-details-jobs-unified-top-card__job-title")
-             or _safe_text(driver, ".jobs-unified-top-card__job-title")
-             or _safe_text(driver, "h1.t-24")
-             or _safe_text(driver, "h1"))
-    company = (_safe_text(driver, "a.job-details-jobs-unified-top-card__company-name")
-               or _safe_text(driver, ".jobs-unified-top-card__company-name")
-               or _safe_text(driver, ".job-details-jobs-unified-top-card__company-name")
-               or _safe_text(driver, ".topcard__org-name-link"))
+    # LinkedIn now uses obfuscated CSS classes — use semantic/structural selectors
+    # Wait explicitly for h1 since it loads async via React
+    try:
+        WebDriverWait(driver, 8).until(EC.presence_of_element_located((By.XPATH, "//h1")))
+    except TimeoutException:
+        pass
+
+    # Primary: extract from <title> tag — format: "Job Title | Company | LinkedIn"
+    # This is always populated even when React hasn't rendered h1 yet.
+    title = ""
+    company = ""
+    page_title = driver.title or ""
+    if " | " in page_title:
+        parts = [p.strip() for p in page_title.split(" | ")]
+        if len(parts) >= 2 and parts[-1].lower() == "linkedin":
+            title = parts[0]
+            company = parts[1] if len(parts) >= 3 else ""
+        elif len(parts) >= 2:
+            title = parts[0]
+            company = parts[1]
+
+    # Fallback: DOM selectors (may work when React has rendered)
+    if not title:
+        title = (_safe_text(driver, "h1") or "")
+    if not company:
+        company = (_safe_text(driver, "a[class*='company']")
+                   or _safe_text(driver, "[class*='company-name']")
+                   or _safe_text(driver, ".topcard__org-name-link")
+                   or "")
+
+    # Location
     location = (_safe_text(driver, ".job-details-jobs-unified-top-card__bullet")
                 or _safe_text(driver, ".jobs-unified-top-card__bullet")
-                or _safe_text(driver, ".topcard__flavor--bullet"))
+                or _safe_text(driver, ".topcard__flavor--bullet")
+                or "")
     description = _extract_linkedin_description(driver)
     logger.debug("  LinkedIn detail: title=%r desc_len=%d url=%s",
                  title[:40] if title else "", len(description), url[-60:])
 
     easy_apply = False
     try:
-        btn = driver.find_element(By.CSS_SELECTOR, "button.jobs-apply-button")
-        easy_apply = "easy apply" in btn.text.lower()
+        # LinkedIn uses obfuscated CSS — use aria-label which is stable
+        btns = driver.find_elements(
+            By.XPATH,
+            "//button[contains(@aria-label,'Easy Apply') or contains(@aria-label,'easy apply')]"
+        )
+        if not btns:
+            # Fallback: any button whose visible text contains "easy apply"
+            btns = driver.find_elements(
+                By.XPATH,
+                "//button[contains(translate(.,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'easy apply')]"
+            )
+        easy_apply = len(btns) > 0
     except (NoSuchElementException, StaleElementReferenceException):
         easy_apply = False
 
@@ -741,12 +801,42 @@ def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
     try:
         driver.get(job_detail["canonical_url"] or job_detail["url"])
         wait = WebDriverWait(driver, 12)
-        btn = wait.until(EC.element_to_be_clickable(
-            (By.CSS_SELECTOR, "button.jobs-apply-button")
-        ))
-        if "easy apply" not in btn.text.lower():
-            return "FAILED", "", None  # external apply — do not attempt
-        btn.click()
+
+        # Strategy 1: Easy Apply button on standalone job page
+        btn = None
+        try:
+            btn = wait.until(EC.element_to_be_clickable(
+                (By.XPATH, "//button[contains(@aria-label,'Easy Apply to') or "
+                           "(contains(@aria-label,'Easy Apply') and not(contains(@aria-label,'filter')))]")
+            ))
+        except TimeoutException:
+            pass
+
+        # Strategy 2: LinkedIn now shows Easy Apply in side panel from search results.
+        # If standalone page has no button, navigate to search+click the card.
+        if not btn:
+            logger.info("  LinkedIn: no Easy Apply on standalone page, trying search panel for %s", source_id)
+            search_url = (
+                f"https://www.linkedin.com/jobs/search/?keywords={job_detail.get('title','test engineer').replace(' ','%20')}"
+                f"&f_AL=true&sortBy=DD"
+            )
+            driver.get(search_url)
+            time.sleep(3)
+            # Click the matching job card
+            job_links = driver.find_elements(By.XPATH, f"//a[contains(@href,'/jobs/view/{source_id}')]")
+            if job_links:
+                job_links[0].click()
+                time.sleep(3)
+                try:
+                    btn = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(
+                        (By.XPATH, f"//button[contains(@aria-label,'Easy Apply to')]")
+                    ))
+                except TimeoutException:
+                    pass
+
+        if not btn:
+            logger.info("  LinkedIn: no Easy Apply button found for %s → FAILED", source_id)
+            return "FAILED", "", None
         time.sleep(2)
 
         cv_uploaded = False
@@ -954,6 +1044,11 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                     try:
                         full_detail = scrape_job_details(driver, url, limiter)
                         if full_detail and full_detail.get("description"):
+                            # Preserve card title/company if detail page returned empty
+                            if not full_detail.get("title"):
+                                full_detail["title"] = detail["title"]
+                            if not full_detail.get("company"):
+                                full_detail["company"] = detail["company"]
                             detail.update(full_detail)
                             result = score_job(detail["title"], detail["description"], detail["location"])
                     except (PortalBlocked, RateLimitExceeded) as e:
