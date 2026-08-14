@@ -460,9 +460,33 @@ def _extract_linkedin_description(driver) -> str:
     try:
         body_text = driver.find_element(By.TAG_NAME, "body").text
         first300 = body_text[:300].lower()
+        # LinkedIn nav fingerprint — reject if body starts with navigation elements
+        li_nav_signals = ["my network", "for business", "messaging", "notifications", "learning"]
+        is_li_nav = sum(1 for p in li_nav_signals if p in first300) >= 2
         is_noise = sum(1 for p in _BODY_NOISE_PHRASES if p in first300) >= 2
-        if len(body_text) > 300 and not is_noise:
+        if len(body_text) > 300 and not is_noise and not is_li_nav:
             return body_text[:8000]
+    except Exception:
+        pass
+
+    # JSON-LD / embedded JSON: LinkedIn embeds job details in page source
+    try:
+        import re, json
+        src = driver.page_source
+        # Try JSON-LD structured data
+        m = re.search(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', src, re.DOTALL)
+        if m:
+            data = json.loads(m.group(1))
+            desc = data.get("description", "")
+            if len(desc) > 100:
+                import html
+                return re.sub(r'<[^>]+>', ' ', html.unescape(desc))[:8000]
+        # Try voyager API data embedded in page
+        m2 = re.search(r'"description"\s*:\s*\{[^}]*"text"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}', src)
+        if m2:
+            text = m2.group(1).replace('\\n', '\n').replace('\\"', '"')
+            if len(text) > 100:
+                return text[:8000]
     except Exception:
         pass
 
@@ -669,6 +693,55 @@ def _answer_for_label(label_text):
     return None
 
 
+def _is_typeahead(field):
+    """True if a text input is an autocomplete/typeahead (e.g. location/city)."""
+    try:
+        return (
+            (field.get_attribute("aria-autocomplete") or "") == "list"
+            or (field.get_attribute("role") or "") == "combobox"
+            or "typeahead" in (field.get_attribute("class") or "").lower()
+        )
+    except (WebDriverException, StaleElementReferenceException):
+        return False
+
+
+def _select_typeahead(driver, field, value):
+    """
+    Fill a typeahead field then SELECT the first suggestion from the dropdown.
+    LinkedIn location fields reject free text ('Please enter a valid answer')
+    unless an option is chosen from the listbox.
+    """
+    try:
+        field.click()
+        time.sleep(0.2)
+        field.send_keys(Keys.CONTROL + "a")
+        field.send_keys(Keys.DELETE)
+        time.sleep(0.2)
+        for ch in str(value):
+            field.send_keys(ch)
+            time.sleep(0.05)
+        time.sleep(1.4)  # wait for suggestion dropdown to populate
+        # Try clicking the first listbox option
+        options = driver.find_elements(By.XPATH,
+            "//div[@role='listbox']//div[@role='option'] | "
+            "//ul[@role='listbox']//li[@role='option'] | "
+            "//div[contains(@class,'typeahead')]//div[@role='option'] | "
+            "//div[contains(@class,'basic-typeahead')]//div[@role='option']")
+        options = [o for o in options if o.is_displayed()]
+        if options:
+            options[0].click()
+            time.sleep(0.3)
+            return True
+        # Fallback: keyboard select first suggestion
+        field.send_keys(Keys.ARROW_DOWN)
+        time.sleep(0.3)
+        field.send_keys(Keys.RETURN)
+        time.sleep(0.3)
+        return True
+    except (WebDriverException, StaleElementReferenceException):
+        return False
+
+
 def _fill_text_field(field, value):
     """Clear and fill a text/number input robustly."""
     try:
@@ -716,6 +789,17 @@ def _fill_form_page(driver):
             # Don't overwrite the name field (LinkedIn pre-fills it from profile)
             if any(k in label_text.lower() for k in ["first name", "last name",
                                                        "full name", "your name"]):
+                continue
+
+            is_location = any(k in label_text.lower() for k in
+                              ["location", "city", "where are you"])
+
+            # Typeahead / location fields must select from the dropdown, even if
+            # LinkedIn pre-filled text (it still shows 'enter a valid answer').
+            if _is_typeahead(field) or is_location:
+                city = _answer_for_label(label_text) or "Bengaluru"
+                if _select_typeahead(driver, field, city):
+                    filled = True
                 continue
 
             answer = _answer_for_label(label_text)
@@ -791,6 +875,26 @@ def _fill_form_page(driver):
     return filled
 
 
+def _safe_click(driver, el):
+    """Click that survives overlay interception (autocomplete dropdowns, etc.).
+    Falls back to a direct JS click. Never sends ESC (that closes the modal)."""
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+        time.sleep(0.2)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        el.click()
+        return True
+    except (ElementClickInterceptedException, WebDriverException,
+            StaleElementReferenceException):
+        try:
+            driver.execute_script("arguments[0].click();", el)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+
 def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
     """Return (status, confirmation_text, evidence_path).
 
@@ -825,7 +929,7 @@ def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
             # Click the matching job card
             job_links = driver.find_elements(By.XPATH, f"//a[contains(@href,'/jobs/view/{source_id}')]")
             if job_links:
-                job_links[0].click()
+                _safe_click(driver, job_links[0])
                 time.sleep(3)
                 try:
                     btn = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(
@@ -837,7 +941,12 @@ def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
         if not btn:
             logger.info("  LinkedIn: no Easy Apply button found for %s → FAILED", source_id)
             return "FAILED", "", None
-        time.sleep(2)
+
+        # Click Easy Apply to open the application modal.
+        if not _safe_click(driver, btn):
+            logger.info("  LinkedIn: could not click Easy Apply for %s → FAILED", source_id)
+            return "FAILED", "", None
+        time.sleep(2.5)
 
         cv_uploaded = False
         for step in range(10):  # increased from 6 — some forms have many steps
@@ -862,9 +971,7 @@ def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
                 "normalize-space(.)='Submit application']",
             )
             if submit_btns:
-                try:
-                    submit_btns[0].click()
-                except (ElementClickInterceptedException, StaleElementReferenceException):
+                if not _safe_click(driver, submit_btns[0]):
                     time.sleep(1)
                     continue
                 time.sleep(2.5)
@@ -883,23 +990,19 @@ def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
                 "normalize-space(.)='Next']",
             )
             if next_btns:
-                try:
-                    next_btns[0].click()
+                if _safe_click(driver, next_btns[0]):
                     time.sleep(1.5)
                     continue
-                except (ElementClickInterceptedException, StaleElementReferenceException):
-                    break
+                break
 
             review_btns = driver.find_elements(
                 By.XPATH, "//button[contains(@aria-label,'Review') or normalize-space(.)='Review']"
             )
             if review_btns:
-                try:
-                    review_btns[0].click()
+                if _safe_click(driver, review_btns[0]):
                     time.sleep(1.5)
                     continue
-                except (ElementClickInterceptedException, StaleElementReferenceException):
-                    break
+                break
             break
 
         # Could not complete — dismiss modal, report UNKNOWN (form state unclear).
