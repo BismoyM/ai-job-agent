@@ -12,6 +12,7 @@ Safety guarantees:
 """
 
 import os
+import re
 import time
 import random
 import logging
@@ -759,6 +760,169 @@ def _fill_text_field(field, value):
         pass
 
 
+def _label_for(driver, el):
+    """Best-effort label text for a form element."""
+    try:
+        eid = el.get_attribute("id")
+        if eid:
+            try:
+                return driver.find_element(By.CSS_SELECTOR, f"label[for='{eid}']").text
+            except NoSuchElementException:
+                pass
+        return (el.get_attribute("aria-label") or el.get_attribute("placeholder")
+                or el.get_attribute("value") or "")
+    except (WebDriverException, StaleElementReferenceException):
+        return ""
+
+
+# Fields we must NEVER auto-guess — leave blank so they route to MANUAL_REVIEW.
+_SENSITIVE = [
+    "ctc", "salary", "compensation", "current annual", "expected annual",
+    "notice period", "sponsor", "visa", "work authorization", "authoriz",
+    "date of birth", "gender", "disability", "race", "ethnicity", "veteran",
+    "citizenship", "nationality",
+]
+
+
+def _is_sensitive(label):
+    l = (label or "").lower()
+    return any(k in l for k in _SENSITIVE)
+
+
+# Option text that means little/no experience — never auto-pick these.
+_LOW_EXP_MARKERS = [
+    "recent graduate", "fresher", "entry level", "entry-level", "less than",
+    "no experience", "student", "intern", "0-1", "0 - 1", "0 to 1", "< 1",
+    "beginner", "trainee",
+]
+_EXP_YEARS = 5  # applicant's total years of experience
+
+
+def _looks_like_experience(label, option_texts):
+    blob = (label + " " + " ".join(option_texts)).lower()
+    if any(k in blob for k in ["year", "experience", "graduate", "seniority", "level"]):
+        return True
+    return any(re.search(r"\d+\s*[-+to]", t) for t in option_texts)
+
+
+def _pick_experience_option(option_texts, target=_EXP_YEARS):
+    """Choose the option best matching `target` years of experience.
+    Ranges containing target win; low-experience options are avoided."""
+    best, best_score = None, -1e9
+    for t in option_texts:
+        tl = t.lower()
+        nums = [int(x) for x in re.findall(r"\d+", t)]
+        if any(m in tl for m in _LOW_EXP_MARKERS):
+            score = -100
+        elif nums:
+            lo, hi = min(nums), max(nums)
+            if lo <= target <= hi:
+                score = 100
+            else:
+                score = 50 - min(abs(n - target) for n in nums)
+                if hi >= target:
+                    score += 5
+        elif any(k in tl for k in ["senior", "mid", "experienced", "expert", "5+", "lead"]):
+            score = 60
+        elif "associate" in tl:
+            score = 40
+        elif tl == "yes":
+            score = 30
+        else:
+            score = 0
+        if score > best_score:
+            best_score, best = score, t
+    return best
+
+
+def _fill_unanswered_required(driver):
+    """Fallback pass: fill remaining REQUIRED screening fields with safe defaults
+    so multi-step Easy Apply forms can complete. Sensitive fields are skipped."""
+    filled = False
+    # Numeric / experience text inputs still empty -> 5 (typical SDET default)
+    for field in driver.find_elements(By.CSS_SELECTOR,
+            "input[type='text'], input[type='number']"):
+        try:
+            if not field.is_displayed() or not field.is_enabled():
+                continue
+            if (field.get_attribute("value") or "").strip():
+                continue
+            if _is_typeahead(field):
+                continue
+            label = _label_for(driver, field)
+            ll = label.lower()
+            if _is_sensitive(label):
+                continue
+            if any(k in ll for k in ["first name", "last name", "full name",
+                                     "your name", "email", "city", "location", "phone"]):
+                continue
+            ftype = field.get_attribute("type")
+            if ftype == "number" or any(k in ll for k in
+                    ["how many", "years", "experience", "rate", "scale", "number of"]):
+                _fill_text_field(field, "5")
+                filled = True
+        except (WebDriverException, StaleElementReferenceException):
+            continue
+
+    # Radio groups with nothing selected -> prefer 'Yes', else first option
+    groups = {}
+    for radio in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']"):
+        try:
+            if not radio.is_displayed():
+                continue
+            name = radio.get_attribute("name") or ""
+            groups.setdefault(name, []).append(radio)
+        except StaleElementReferenceException:
+            continue
+    for radios in groups.values():
+        try:
+            if any(r.is_selected() for r in radios):
+                continue
+            if _is_sensitive(_label_for(driver, radios[0])):
+                continue
+            chosen = None
+            for r in radios:
+                val = (r.get_attribute("value") or "").lower()
+                rl = _label_for(driver, r).strip().lower()
+                if val == "yes" or rl == "yes" or "yes" in val:
+                    chosen = r
+                    break
+            chosen = chosen or radios[0]
+            _safe_click(driver, chosen)
+            filled = True
+        except (WebDriverException, StaleElementReferenceException):
+            continue
+
+    # Selects still on placeholder -> experience-aware / first real option
+    for sel in driver.find_elements(By.TAG_NAME, "select"):
+        try:
+            if not sel.is_displayed() or not sel.is_enabled():
+                continue
+            label = _label_for(driver, sel)
+            if _is_sensitive(label):
+                continue
+            s = SeleniumSelect(sel)
+            cur = (s.first_selected_option.text or "").strip().lower()
+            if cur and cur not in ("select an option", "select", "please select", "--"):
+                continue
+            real = [(opt.text or "").strip() for opt in s.options
+                    if (opt.text or "").strip().lower()
+                    not in ("", "select an option", "select", "please select", "--")]
+            if not real:
+                continue
+            if _looks_like_experience(label, real):
+                picked = _pick_experience_option(real)
+            else:
+                picked = next((t for t in real if t.lower() == "yes"), real[0])
+            if picked:
+                s.select_by_visible_text(picked)
+                filled = True
+        except (WebDriverException, StaleElementReferenceException):
+            continue
+
+    return filled
+
+
 def _fill_form_page(driver):
     """
     Auto-fill all visible form fields on the current Easy Apply step.
@@ -830,12 +994,23 @@ def _fill_form_page(driver):
             # Try to select matching option
             try:
                 s = SeleniumSelect(sel)
-                answer_lower = answer.lower()
-                for opt in s.options:
-                    if answer_lower in opt.text.lower():
-                        s.select_by_visible_text(opt.text)
+                real = [(opt.text or "").strip() for opt in s.options
+                        if (opt.text or "").strip().lower()
+                        not in ("", "select an option", "select", "please select", "--")]
+                # Experience dropdowns: pick the option matching ~5 years, not a
+                # naive substring match (which would grab '15 years' for '5').
+                if _looks_like_experience(label_text, real):
+                    picked = _pick_experience_option(real)
+                    if picked:
+                        s.select_by_visible_text(picked)
                         filled = True
-                        break
+                else:
+                    answer_lower = answer.lower()
+                    for opt in s.options:
+                        if answer_lower in opt.text.lower():
+                            s.select_by_visible_text(opt.text)
+                            filled = True
+                            break
             except (WebDriverException, StaleElementReferenceException):
                 pass
 
@@ -871,6 +1046,13 @@ def _fill_form_page(driver):
 
     except Exception as e:  # noqa: BLE001
         logger.debug("_fill_form_page error (non-fatal): %s", e)
+
+    # Fallback: fill any remaining required screening fields (non-sensitive)
+    try:
+        if _fill_unanswered_required(driver):
+            filled = True
+    except Exception as e:  # noqa: BLE001
+        logger.debug("_fill_unanswered_required error (non-fatal): %s", e)
 
     return filled
 

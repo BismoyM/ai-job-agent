@@ -40,6 +40,9 @@ import scrapers.weworkremotely_scraper as weworkremotely
 import scrapers.remoteok_scraper as remoteok
 import scrapers.himalayas_scraper as himalayas
 import scrapers.company_careers_scraper as company_careers
+import scrapers.dice_scraper as dice
+import scrapers.wellfound_scraper as wellfound
+import scrapers.jobicy_scraper as jobicy
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -135,9 +138,12 @@ def run_once(headless: bool = False, dry_run: bool = False) -> bool:
     # (label, callable, crawl-budget ratio for logging)
     remote_boards = [
         ("We Work Remotely (Remote-first)", weworkremotely.run, 0.35),
-        ("Remote OK (Remote-first)", remoteok.run, 0.15),
-        ("Himalayas (Remote-first)", himalayas.run, 0.15),
-        ("Company Careers (Direct)", company_careers.run, 0.15),
+        ("Remote OK (Remote-first)", remoteok.run, 0.10),
+        ("Himalayas (Remote-first)", himalayas.run, 0.10),
+        ("Dice (Remote-first)", dice.run, 0.15),
+        ("Wellfound (Remote-first)", wellfound.run, 0.10),
+        ("Jobicy (International Remote)", jobicy.run, 0.20),
+        ("Company Careers (Direct)", company_careers.run, 0.10),
     ]
     for label, fn, ratio in remote_boards:
         logger.info("▶ %s [budget ~%d%%]...", label, int(ratio * 100))

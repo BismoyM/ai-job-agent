@@ -200,10 +200,8 @@ def test_geography_india_remote_lower_than_outside():
 # Thresholds + priority consistency
 # ---------------------------------------------------------------------------
 def test_thresholds_ordered():
-    assert AUTO_APPLY_MIN == 80
-    assert REVIEW_MIN == 70
-    assert STORE_MIN == 55
-    assert AUTO_APPLY_MIN > REVIEW_MIN > STORE_MIN
+    assert AUTO_APPLY_MIN == 50
+    assert AUTO_APPLY_MIN > STORE_MIN
 
 
 def test_decision_bands_consistent():

@@ -14,6 +14,7 @@ import json
 import time
 import random
 import logging
+import re
 from datetime import datetime, timezone
 
 from selenium import webdriver
@@ -121,7 +122,6 @@ def _clean_profile_locks(profile_dir: str):
 
 
 def build_driver(headless: bool = False):
-    import tempfile
     profile_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "chrome_profiles", "naukri")
     os.makedirs(profile_dir, exist_ok=True)
     _clean_profile_locks(profile_dir)
@@ -142,11 +142,17 @@ def build_driver(headless: bool = False):
         driver = webdriver.Chrome(options=opts)
         return driver
     except WebDriverException:
-        # Profile may be corrupt — fall back to a temp profile
-        logger.warning("Naukri: profile failed to start, using temp profile")
-        tmp = tempfile.mkdtemp(prefix="naukri_tmp_")
+        # Profile may be corrupt/locked — fall back to a repo-local profile.
+        logger.warning("Naukri: profile failed to start, using fallback profile")
+        fallback_dir = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "chrome_profiles",
+            "naukri_fallback",
+        )
+        os.makedirs(fallback_dir, exist_ok=True)
+        _clean_profile_locks(fallback_dir)
         opts2 = Options()
-        opts2.add_argument(f"--user-data-dir={tmp}")
+        opts2.add_argument(f"--user-data-dir={fallback_dir}")
         if headless:
             opts2.add_argument("--headless=new")
         opts2.add_argument("--no-sandbox")
@@ -276,6 +282,13 @@ def login(driver, email: str, password: str) -> bool:
 
 
 _JOB_HREF_PATTERNS = ("job-listings", "/jobs/", "-jobs-in-", "jobId=", "/job/")
+_SEARCH_PAGE_LIMIT = 3
+_STALE_DESC_LEN = 800
+_PROMISING_REFRESH_TERMS = (
+    "network", "networking", "protocol", "firewall", "security", "sdwan",
+    "sd-wan", "l2", "l3", "routing", "switching", "sdet", "test", "qa",
+    "automation", "validation", "wireshark", "ixia", "spirent", "python",
+)
 
 
 def _is_job_href(href: str) -> bool:
@@ -288,6 +301,7 @@ _FETCH_INTERCEPTOR = """
     (function() {
         const _orig = window.fetch;
         window._naukriJobDetails = null;
+        window._naukriJobDetailsUrl = null;
         window.fetch = async function(...args) {
             const url = args[0] instanceof Request ? args[0].url : String(args[0]);
             const resp = await _orig.apply(this, args);
@@ -295,6 +309,27 @@ _FETCH_INTERCEPTOR = """
                 const clone = resp.clone();
                 clone.text().then(body => {
                     window._naukriJobDetails = body;
+                    window._naukriJobDetailsUrl = url;
+                }).catch(() => {});
+            }
+            return resp;
+        };
+    })();
+"""
+
+_DETAIL_INTERCEPTOR = """
+    (function() {
+        const _orig = window.fetch;
+        window._naukriDetailBody = null;
+        window._naukriDetailUrl = null;
+        window.fetch = async function(...args) {
+            const url = args[0] instanceof Request ? args[0].url : String(args[0]);
+            const resp = await _orig.apply(this, args);
+            if (url.includes('/jobapi/v4/job/')) {
+                const clone = resp.clone();
+                clone.text().then(body => {
+                    window._naukriDetailBody = body;
+                    window._naukriDetailUrl = url;
                 }).catch(() => {});
             }
             return resp;
@@ -303,53 +338,18 @@ _FETCH_INTERCEPTOR = """
 """
 
 
-def search_jobs(driver, title: str, limiter: RateLimiter) -> list:
+def _search_url(title: str, page: int = 1) -> str:
     slug = title.lower().replace(" ", "-")
-    url = f"{BASE_URL}/{slug}-jobs?experience=3"
+    page_suffix = "" if page <= 1 else f"-{page}"
+    return f"{BASE_URL}/{slug}-jobs{page_suffix}?experience=3"
 
-    # Install interceptor BEFORE the page loads so it captures the initial API call
-    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _FETCH_INTERCEPTOR})
 
-    limiter.wait()
-    driver.get(url)
-
-    # Poll up to 20s for the interceptor to capture the jobapi/v3/search response
-    body = None
-    for _ in range(20):
-        time.sleep(1)
-        body = driver.execute_script("return window._naukriJobDetails;")
-        if body:
-            break
-
-    if not body:
-        # Interceptor missed the call (e.g. interceptor not yet active) —
-        # fall back to reading job links directly from the DOM anchors
-        logger.warning("  Naukri: fetch interceptor missed API call for '%s', falling back to DOM", title)
-        all_anchors = driver.find_elements(By.TAG_NAME, "a")
-        seen_hrefs = set()
-        dom_results = []
-        for a in all_anchors:
-            try:
-                href = a.get_attribute("href") or ""
-            except StaleElementReferenceException:
-                continue
-            href = href.split("?")[0]
-            if _is_job_href(href) and href not in seen_hrefs:
-                seen_hrefs.add(href)
-                dom_results.append({"url": href, "title": "", "company": "",
-                                    "location": "", "experience": "",
-                                    "skills": "", "description": ""})
-        logger.info("  Naukri: DOM fallback found %d links for '%s'", len(dom_results), title)
-        return dom_results
-
+def _parse_search_body(body: str, title: str) -> list:
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
         logger.warning("  Naukri: API body not JSON for '%s'", title)
         return []
-
-    if limiter.check_response_text(body[:3000]):
-        raise PortalBlocked("Naukri bot wall on search")
 
     jobs = data.get("jobDetails", [])
     logger.info("  Naukri: API returned %d/%d jobs for '%s'",
@@ -385,9 +385,11 @@ def search_jobs(driver, title: str, limiter: RateLimiter) -> list:
             experience = str(exp) if exp else ""
 
         # Description from API (may be HTML or snippet)
-        desc = (j.get("jobDescription", "")
-                or j.get("jobDesc", "")
-                or j.get("placeholders", [{}])[0].get("label", "") if j.get("placeholders") else "")
+        placeholders = j.get("placeholders") or []
+        placeholder_desc = ""
+        if placeholders and isinstance(placeholders[0], dict):
+            placeholder_desc = placeholders[0].get("label", "")
+        desc = j.get("jobDescription", "") or j.get("jobDesc", "") or placeholder_desc
         skills = j.get("tagsAndSkills", "") or j.get("skills", "") or ""
 
         results.append({
@@ -402,6 +404,186 @@ def search_jobs(driver, title: str, limiter: RateLimiter) -> list:
     return results
 
 
+def _dom_search_results(driver, title: str) -> list:
+    logger.warning("  Naukri: fetch interceptor missed API call for '%s', falling back to DOM", title)
+    all_anchors = driver.find_elements(By.TAG_NAME, "a")
+    seen_hrefs = set()
+    dom_results = []
+    for a in all_anchors:
+        try:
+            href = a.get_attribute("href") or ""
+        except StaleElementReferenceException:
+            continue
+        href = href.split("?")[0]
+        if _is_job_href(href) and href not in seen_hrefs:
+            seen_hrefs.add(href)
+            dom_results.append({"url": href, "title": "", "company": "",
+                                "location": "", "experience": "",
+                                "skills": "", "description": ""})
+    logger.info("  Naukri: DOM fallback found %d links for '%s'", len(dom_results), title)
+    return dom_results
+
+
+def _search_jobs_page(driver, title: str, limiter: RateLimiter, page: int) -> list:
+    url = _search_url(title, page)
+
+    # Install interceptor BEFORE the page loads so it captures the initial API call
+    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _FETCH_INTERCEPTOR})
+    try:
+        driver.execute_script("window._naukriJobDetails = null;")
+        driver.execute_script("window._naukriJobDetailsUrl = null;")
+    except WebDriverException:
+        pass
+
+    limiter.wait()
+    driver.get(url)
+
+    # Poll up to 20s for the interceptor to capture the jobapi/v3/search response
+    body = None
+    for _ in range(20):
+        time.sleep(1)
+        body = driver.execute_script("return window._naukriJobDetails;")
+        if body:
+            break
+
+    if not body:
+        # Interceptor missed the call (e.g. interceptor not yet active) —
+        # fall back to reading job links directly from the DOM anchors
+        return _dom_search_results(driver, title)
+
+    if limiter.check_response_text(body[:3000]):
+        raise PortalBlocked("Naukri bot wall on search")
+
+    return _parse_search_body(body, title)
+
+
+def _search_jobs_api_page(driver, api_url: str, title: str, limiter: RateLimiter,
+                          page: int) -> list:
+    if not api_url:
+        return []
+    limiter.wait()
+    body = driver.execute_async_script("""
+        const rawUrl = arguments[0];
+        const pageNo = arguments[1];
+        const cb = arguments[arguments.length - 1];
+        try {
+            const u = new URL(rawUrl, window.location.origin);
+            u.searchParams.set('pageNo', String(pageNo));
+            u.searchParams.set('noOfResults', u.searchParams.get('noOfResults') || '20');
+            fetch(u.toString(), {credentials: 'include'})
+                .then(r => r.text())
+                .then(t => cb(t))
+                .catch(e => cb('ERROR:' + e.message));
+        } catch (e) {
+            cb('ERROR:' + e.message);
+        }
+    """, api_url, page)
+    if not body or body.startswith("ERROR:"):
+        logger.warning("  Naukri: API page %d fetch failed for '%s': %s",
+                       page, title, body[:120] if body else "empty")
+        return []
+    if limiter.check_response_text(body[:3000]):
+        raise PortalBlocked("Naukri bot wall on search API page")
+    return _parse_search_body(body, title)
+
+
+def search_jobs(driver, title: str, limiter: RateLimiter) -> list:
+    results = []
+    seen_urls = set()
+    api_url = ""
+    for page in range(1, _SEARCH_PAGE_LIMIT + 1):
+        if page == 1:
+            page_results = _search_jobs_page(driver, title, limiter, page)
+            try:
+                api_url = driver.execute_script("return window._naukriJobDetailsUrl || '';")
+            except WebDriverException:
+                api_url = ""
+        else:
+            page_results = _search_jobs_api_page(driver, api_url, title, limiter, page)
+        if not page_results:
+            break
+        new_count = 0
+        for job in page_results:
+            url = job.get("url", "")
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            results.append(job)
+            new_count += 1
+        logger.info("  Naukri: page %d added %d new jobs for '%s'", page, new_count, title)
+        if new_count == 0:
+            break
+    return results
+
+
+def _promising_for_refresh(api_job: dict, existing: dict = None) -> bool:
+    text = " ".join(str(x or "") for x in [
+        api_job.get("title"), api_job.get("company"), api_job.get("description"),
+        api_job.get("skills"), (existing or {}).get("title"),
+        (existing or {}).get("description"),
+    ]).lower()
+    return any(term in text for term in _PROMISING_REFRESH_TERMS)
+
+
+def _needs_duplicate_refresh(existing: dict, api_job: dict, min_score: float) -> bool:
+    """True when an existing Naukri row should be enriched/re-scored.
+
+    Older runs stored many promising one-click Naukri rows with empty/snippet
+    descriptions, then the duplicate short-circuit preserved LOW_SCORE forever.
+    Only refresh non-terminal rows; never re-open SUBMITTED/APPLYING/UNKNOWN.
+    """
+    if not existing:
+        return False
+    if existing.get("application_status") in {"SUBMITTED", "APPLYING", "UNKNOWN"}:
+        return False
+    if not _promising_for_refresh(api_job, existing):
+        return False
+    desc_len = len(existing.get("description") or "")
+    score = existing.get("match_score") or 0
+    status = existing.get("eligibility_status") or ""
+    method = existing.get("application_method") or ""
+    if method == AppMethod.EXTERNAL.value and existing.get("application_status") == "MANUAL_REVIEW":
+        return False
+    return (
+        desc_len < _STALE_DESC_LEN
+        or score < min_score
+        or status in {"LOW_SCORE", "HARD_REJECT", "REVIEW", "INELIGIBLE"}
+        or method == AppMethod.UNKNOWN.value
+    )
+
+
+def _upsert_scored_naukri_job(detail: dict, source_id: str, canonical: str,
+                              job_hash: str, application_status: str = "NOT_STARTED"):
+    result = score_job(detail["title"], detail["description"],
+                       detail["location"], detail["experience"])
+    job_id = store.upsert_job({
+        "portal": PORTAL,
+        "source_job_id": source_id,
+        "canonical_url": canonical,
+        "company": detail["company"],
+        "title": detail["title"],
+        "location": detail["location"],
+        "remote_type": detail.get("remote_type", "UNKNOWN"),
+        "experience_required": detail["experience"],
+        "description": detail["description"][:5000],
+        "skills": result["skills"],
+        "job_hash": job_hash,
+        "application_method": detail.get("method", "UNKNOWN"),
+        "match_score": result["total"],
+        "automation_fit": result["automation_fit"],
+        "network_security_fit": result["network_security_fit"],
+        "match_reasons": result["match_reasons"],
+        "rejection_reasons": result["rejection_reasons"],
+        "eligibility_status": result["eligibility"],
+        "application_status": application_status,
+    })
+    if result["eligibility"] == "ELIGIBLE":
+        store.update_job_state(job_id, JobState.ELIGIBLE.value)
+    elif result["total"] > 0:
+        store.update_job_state(job_id, JobState.SCORED.value)
+    return job_id, result
+
+
 def _safe_text(driver, selector: str) -> str:
     try:
         return driver.find_element(By.CSS_SELECTOR, selector).text.strip()
@@ -409,17 +591,96 @@ def _safe_text(driver, selector: str) -> str:
         return ""
 
 
+def _strip_html(text: str) -> str:
+    text = text or ""
+    text = re.sub(r"(?i)<br\\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|li|ul|ol|strong|span|h\\d)>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = (text.replace("&nbsp;", " ").replace("&amp;", "&")
+            .replace("&lt;", "<").replace("&gt;", ">"))
+    return re.sub(r"[ \\t\\r\\f\\v]+", " ", text).strip()
+
+
+def _method_from_apply_type(apply_type: str, hide_apply: bool = False) -> str:
+    if hide_apply:
+        return AppMethod.UNKNOWN.value
+    apply_type = (apply_type or "").lower()
+    if "company" in apply_type:
+        return AppMethod.EXTERNAL.value
+    if "quick" in apply_type or "apply" in apply_type:
+        return AppMethod.ONE_CLICK.value
+    return AppMethod.UNKNOWN.value
+
+
+def _detail_from_api_body(body: str, url: str):
+    if not body:
+        return None
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    jd = data.get("jobDetails") or data.get("jobDetail") or {}
+    if not jd:
+        return None
+
+    company_detail = jd.get("companyDetail") or {}
+    locs = jd.get("locations") or jd.get("location") or []
+    if isinstance(locs, list):
+        location = ", ".join(
+            (l.get("label") or l.get("name") or "").strip()
+            for l in locs if isinstance(l, dict) and (l.get("label") or l.get("name"))
+        )
+    elif isinstance(locs, dict):
+        location = locs.get("label") or locs.get("name") or ""
+    else:
+        location = str(locs or "")
+
+    min_exp = jd.get("minimumExperience")
+    max_exp = jd.get("maximumExperience")
+    if min_exp is not None and max_exp is not None:
+        experience = f"{min_exp}-{max_exp} Yrs"
+    else:
+        experience = jd.get("experienceText") or jd.get("experience") or ""
+
+    raw_desc = _strip_html(jd.get("description") or jd.get("jobDescription") or "")
+    skills = jd.get("tagsAndSkills") or jd.get("keySkills") or ""
+    if isinstance(skills, list):
+        skills = ", ".join(str(s) for s in skills)
+    description = raw_desc
+    if skills:
+        description = f"{description}\nSkills: {skills}".strip()
+
+    method = _method_from_apply_type(jd.get("jobApplyType"), jd.get("hideApplyButton"))
+    remote_type = "REMOTE" if "remote" in f"{location} {description[:500]}".lower() else "UNKNOWN"
+
+    return {
+        "url": url,
+        "title": jd.get("title") or jd.get("jobTitle") or "",
+        "company": (company_detail.get("name") or jd.get("companyName")
+                    or jd.get("staticCompanyName") or ""),
+        "location": location,
+        "experience": experience,
+        "description": description,
+        "remote_type": remote_type,
+        "method": method,
+    }
+
+
 def scrape_job_details(driver, url: str, limiter: RateLimiter):
     try:
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _DETAIL_INTERCEPTOR})
+        try:
+            driver.execute_script("window._naukriDetailBody = null; window._naukriDetailUrl = null;")
+        except WebDriverException:
+            pass
         limiter.wait()
         driver.get(url)
-        WebDriverWait(driver, 25).until(EC.presence_of_element_located(
-            (By.CSS_SELECTOR, "h1, section.job-desc, div#job_description, "
-             "div.jd-desc, div[class*='job-desc'], div[class*='jd-desc'], "
-             "div[class*='description'], section[class*='description']")
+        WebDriverWait(driver, 25).until(lambda d: (
+            d.execute_script("return !!window._naukriDetailBody;")
+            or len(d.find_element(By.TAG_NAME, "body").text) > 500
         ))
         # Let JS finish populating skeleton loaders before reading text
-        time.sleep(3)
+        time.sleep(1.5)
     except TimeoutException:
         if limiter.check_response_text(driver.page_source[:5000]):
             raise PortalBlocked("Naukri bot wall on detail")
@@ -431,7 +692,26 @@ def scrape_job_details(driver, url: str, limiter: RateLimiter):
         logger.warning("  Naukri: detail error %s: %s", url, e)
         return None
 
-    title = _safe_text(driver, "h1.jd-header-title") or _safe_text(driver, "h1")
+    api_body = ""
+    try:
+        api_body = driver.execute_script("return window._naukriDetailBody || '';")
+    except WebDriverException:
+        api_body = ""
+    api_detail = _detail_from_api_body(api_body, url)
+    if api_detail and api_detail.get("title"):
+        logger.debug("  Naukri: detail API enriched %s (method %s, desc %d)",
+                     api_detail["title"], api_detail.get("method"),
+                     len(api_detail.get("description") or ""))
+        return api_detail
+
+    body_text = ""
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text.strip()
+    except Exception:
+        body_text = ""
+
+    title = (_safe_text(driver, "h1.jd-header-title") or _safe_text(driver, "h1")
+             or (body_text.splitlines()[0].strip() if body_text else ""))
     company = (_safe_text(driver, "a.jd-header-comp-name")
                or _safe_text(driver, "div.jd-header-comp-name")
                or _safe_text(driver, ".comp-name")
@@ -464,11 +744,13 @@ def scrape_job_details(driver, url: str, limiter: RateLimiter):
             main = driver.find_element(By.CSS_SELECTOR, "main, article, div#root, div.container")
             description = main.text[:3000]
         except Exception:
-            pass
+            description = body_text[:3000]
+    if not description and body_text:
+        description = body_text[:3000]
 
     method = "EXTERNAL"
     if driver.find_elements(By.ID, "apply-button") or driver.find_elements(
-            By.XPATH, "//button[normalize-space(.)='Apply']"):
+            By.XPATH, "//button[normalize-space(.)='Apply' or contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'quick apply')]"):
         method = "ONE_CLICK"
     if driver.find_elements(By.XPATH, "//button[contains(.,'Apply on company site')]"):
         method = "EXTERNAL"
@@ -499,7 +781,10 @@ def _classify_method_on_page(driver) -> str:
             "'abcdefghijklmnopqrstuvwxyz'),'company site')]"):
         return AppMethod.EXTERNAL.value
     if driver.find_elements(By.ID, "apply-button") or driver.find_elements(
-            By.XPATH, "//button[normalize-space(.)='Apply']"):
+            By.XPATH,
+            "//button[normalize-space(.)='Apply' or "
+            "contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ',"
+            "'abcdefghijklmnopqrstuvwxyz'),'quick apply')]"):
         return AppMethod.ONE_CLICK.value
     # Already-applied jobs also show no fresh apply button.
     return AppMethod.UNAVAILABLE.value
@@ -745,7 +1030,12 @@ def attempt_apply(driver, job_detail: dict):
         driver.get(job_detail["canonical_url"] or job_detail["url"])
         wait = WebDriverWait(driver, 12)
         try:
-            apply_btn = wait.until(EC.element_to_be_clickable((By.ID, "apply-button")))
+            apply_btn = wait.until(EC.element_to_be_clickable((
+                By.XPATH,
+                "//*[@id='apply-button' or (self::button and "
+                "(normalize-space(.)='Apply' or contains(translate(normalize-space(.),"
+                "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'quick apply')))]"
+            )))
             logger.info("  apply_attempt: found #apply-button, text=%r", apply_btn.text[:60])
         except TimeoutException:
             # Log all visible buttons to diagnose what's on the page
@@ -753,7 +1043,12 @@ def attempt_apply(driver, job_detail: dict):
             btn_texts = [b.text.strip()[:40] for b in all_btns if b.text.strip()]
             logger.info("  apply_attempt: #apply-button timeout. Visible buttons: %s | URL: %s",
                         btn_texts[:8], driver.current_url[:80])
-            btns = driver.find_elements(By.XPATH, "//button[normalize-space(.)='Apply']")
+            btns = driver.find_elements(
+                By.XPATH,
+                "//button[normalize-space(.)='Apply' or "
+                "contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ',"
+                "'abcdefghijklmnopqrstuvwxyz'),'quick apply')]"
+            )
             if not btns:
                 # Detect "Apply on company site" — external redirect, not ONE_CLICK
                 ext_btns = driver.find_elements(
@@ -784,6 +1079,7 @@ def attempt_apply(driver, job_detail: dict):
             # Try to find and click any "Apply" / "Submit" / "Confirm" button
             for xpath in [
                 "//button[normalize-space(.)='Apply']",
+                "//button[contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'quick apply')]",
                 "//button[normalize-space(.)='Submit']",
                 "//button[normalize-space(.)='Confirm']",
                 "//button[contains(@class,'apply')]",
@@ -996,15 +1292,19 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 10,
                 _existing_early = (store.find_job_by_source(PORTAL, source_id)
                                    or store.find_job_by_canonical(canonical))
                 if _existing_early:
+                    _needs_refresh = _needs_duplicate_refresh(
+                        _existing_early, api_job, min_score
+                    )
                     _needs_retry = (
                         _existing_early.get("eligibility_status") == "ELIGIBLE"
                         and _existing_early.get("application_status") == "NOT_STARTED"
-                        and _existing_early.get("application_method") == "ONE_CLICK"
+                        and _existing_early.get("application_method") in ("ONE_CLICK", "UNKNOWN")
                     )
-                    if not _needs_retry:
+                    if not (_needs_retry or _needs_refresh):
                         duplicates += 1
                         continue
-                    # ELIGIBLE+NOT_STARTED: fall through to scrape + retry apply
+                    # ELIGIBLE+NOT_STARTED or stale LOW_SCORE/HARD_REJECT:
+                    # fall through to detail enrichment/re-score/apply.
 
                 # Pre-score from API data (title + skills) before visiting detail page.
                 # Skip Tier 4 (HARD_REJECT) jobs entirely — saves detail page requests.
@@ -1085,8 +1385,24 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 10,
                     store, PORTAL, source_id, canonical, job_hash
                 )
                 if dup:
-                    # Still apply if job was stored as ELIGIBLE but never attempted.
-                    # Trust the DB's stored application_method — it was verified when first scraped.
+                    refresh_existing = _needs_duplicate_refresh(
+                        existing or {}, api_job, min_score
+                    )
+                    if refresh_existing:
+                        job_id, result = _upsert_scored_naukri_job(
+                            detail, source_id, canonical, job_hash,
+                            application_status=(existing or {}).get(
+                                "application_status", "NOT_STARTED"
+                            ),
+                        )
+                        existing = store.get_job(job_id)
+                        logger.info(
+                            "  Naukri refreshed duplicate: score %s, %s/%s, method %s: %s @ %s",
+                            result["total"], result["eligibility"], result["decision"],
+                            detail.get("method", "UNKNOWN"), detail["title"], detail["company"],
+                        )
+                    # Still apply if job is ELIGIBLE but never attempted.
+                    # Trust DB's ONE_CLICK if previously verified, else use current detail method.
                     if existing is None:
                         existing = store.find_job_by_source(PORTAL, source_id)
                     _stored_method = (existing or {}).get("application_method", "")
@@ -1105,34 +1421,10 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 10,
                         duplicates += 1
                         continue
                 else:
-                    result = score_job(detail["title"], detail["description"],
-                                       detail["location"], detail["experience"])
-                    job_id = store.upsert_job({
-                        "portal": PORTAL,
-                        "source_job_id": source_id,
-                        "canonical_url": canonical,
-                        "company": detail["company"],
-                        "title": detail["title"],
-                        "location": detail["location"],
-                        "remote_type": detail.get("remote_type", "UNKNOWN"),
-                        "experience_required": detail["experience"],
-                        "description": detail["description"][:5000],
-                        "skills": result["skills"],
-                        "job_hash": job_hash,
-                        "application_method": detail.get("method", "UNKNOWN"),
-                        "match_score": result["total"],
-                        "automation_fit": result["automation_fit"],
-                        "network_security_fit": result["network_security_fit"],
-                        "match_reasons": result["match_reasons"],
-                        "rejection_reasons": result["rejection_reasons"],
-                        "eligibility_status": result["eligibility"],
-                        "application_status": "NOT_STARTED",
-                    })
+                    job_id, result = _upsert_scored_naukri_job(
+                        detail, source_id, canonical, job_hash
+                    )
                     found += 1
-                    if result["eligibility"] == "ELIGIBLE":
-                        store.update_job_state(job_id, JobState.ELIGIBLE.value)
-                    elif result["total"] > 0:
-                        store.update_job_state(job_id, JobState.SCORED.value)
 
                     if (result["decision"] != "AUTO_APPLY"
                             or detail.get("method") != "ONE_CLICK"):

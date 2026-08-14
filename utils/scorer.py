@@ -31,9 +31,9 @@ from utils.dedup import extract_source_job_id
 # ---------------------------------------------------------------------------
 # Decision thresholds
 # ---------------------------------------------------------------------------
-AUTO_APPLY_MIN = 80   # P0 + P1 — score >= 80 + strong networking/security
+AUTO_APPLY_MIN = 50   # lowered — apply to any job scoring 50%+
 REVIEW_MIN = 70       # P2 — score 70-79
-STORE_MIN = 55        # P3 — fallback SDET with network overlap
+STORE_MIN = 40        # P3 — fallback SDET with network overlap
 
 # ---------------------------------------------------------------------------
 # Tier classification
@@ -152,6 +152,21 @@ def classify_tier(title, description=""):
         if net_desc_hits >= 3:
             return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
         return 3, TIER_LABELS[3], TIER_DOMAIN_MULT[3]
+
+    # Bare networking role titles (no "test"/"qa") — get tier 2 for JD enrichment.
+    # Without a JD we can't confirm relevance; with one, they can upgrade to tier 1.
+    NET_BARE_TITLES = [
+        "network automation", "network engineer", "network developer",
+        "network software engineer", "network platform engineer",
+        "network infrastructure engineer", "network reliability engineer",
+        "network systems engineer", "network operations engineer",
+        "security engineer", "security automation", "network architect",
+    ]
+    if not is_test_titled and _contains_any(t, NET_BARE_TITLES):
+        net_desc_hits = sum(1 for kw in NET_STRONG if kw in d)
+        if net_desc_hits >= 3:
+            return 1, TIER_LABELS[1], TIER_DOMAIN_MULT[1]
+        return 2, TIER_LABELS[2], TIER_DOMAIN_MULT[2]
 
     # No title match: infer from content, else unrelated.
     full = f"{t} {d}"
@@ -529,7 +544,13 @@ def score_job(title, description, location="", experience_text=""):
         rejection_reasons.append("tier4_unrelated_role")
     if is_junior:
         rejection_reasons.append("junior_or_0_1_year")
-    if not any(tok in text for tok in TEST_ROLE_TOKENS):
+    # Waive no_test_qa_terms for strong network/automation domain roles.
+    # "Network Automation Engineer" / "Network Engineer" JDs often say "automate",
+    # "validate", "verify" without the exact tokens — but domain evidence is strong.
+    _has_test_terms = any(tok in text for tok in TEST_ROLE_TOKENS)
+    _strong_domain = domain_sc >= 20 or (tier <= 2 and domain_sc >= 10)
+    _has_validate = any(tok in text for tok in ["validate", "verify", "validation", "automate", "automation"])
+    if not _has_test_terms and not (_strong_domain and _has_validate):
         rejection_reasons.append("no_test_qa_terms")
 
     # --- priority label ---
@@ -540,7 +561,7 @@ def score_job(title, description, location="", experience_text=""):
     # P2: good networking/security with manual+auto mix
     # P3: SDET/QA with meaningful network overlap
     # P4: generic QA/SDET, low network relevance
-    if rejection_reasons or total < 45:
+    if rejection_reasons or total < 25:
         priority = "REJECT"
     elif tier == 1 and domain_sc == 40 and loc_sc >= 5:
         priority = "P0"   # Perfect domain + outside India remote = highest priority
@@ -565,9 +586,11 @@ def score_job(title, description, location="", experience_text=""):
         total = 0
         eligibility, apply_decision, priority = "HARD_REJECT", "REJECT", "REJECT"
     elif tier == 1 and domain_sc >= 35 and loc_sc >= 3:
-        # Strong Tier 1 domain evidence: auto-apply when location is reasonable
         eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
-    elif total >= AUTO_APPLY_MIN and domain_sc >= 20:
+    elif tier == 1 and domain_sc >= 35 and loc_sc >= 1:
+        eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
+    elif total >= AUTO_APPLY_MIN:
+        # 50%+ match → auto-apply (domain check removed to widen net)
         eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
     elif total >= REVIEW_MIN and domain_sc >= 10:
         eligibility, apply_decision = "REVIEW", "REVIEW"

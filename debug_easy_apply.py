@@ -28,8 +28,27 @@ login(driver, os.getenv("LINKEDIN_EMAIL"), os.getenv("LINKEDIN_PASSWORD"))
 print("✅ Logged in to LinkedIn\n")
 
 SEARCHES = [
-    "network test engineer", "network automation engineer",
-    "SDET", "test automation engineer", "QA engineer remote",
+    "network test engineer", "network security engineer",
+    "network automation engineer", "security test engineer",
+    "network QA engineer", "test automation engineer",
+    "SDET", "network validation engineer",
+    "QA automation engineer", "software test engineer",
+    "automation test engineer", "security engineer",
+    "test engineer", "quality assurance engineer",
+    "python automation engineer", "cybersecurity engineer",
+]
+
+# LinkedIn's own curated collections ("best for me"). Premium surfaces the
+# strongest matches + "top applicant" jobs here — we apply to these on the
+# strength of LinkedIn's match signal, not just our own scorer.
+COLLECTIONS = [
+    ("recommended",   "https://www.linkedin.com/jobs/collections/recommended/?start={start}"),
+    ("top-applicant", "https://www.linkedin.com/jobs/collections/top-applicant/?start={start}"),
+]
+SOURCES = COLLECTIONS + [
+    (q, "https://www.linkedin.com/jobs/search/?keywords=" + q.replace(" ", "%20")
+        + "&f_AL=true&sortBy=DD&start={start}")
+    for q in SEARCHES
 ]
 
 def find_easy_apply_button():
@@ -46,25 +65,59 @@ def find_easy_apply_button():
     return None, ""
 
 def panel_description():
-    """Extract the job description text from the side panel."""
+    """Extract the FULL job description from the side panel.
+    Clicks 'see more' to expand the truncated preview first — otherwise the
+    scorer only sees a short blurb and good matches score too low."""
+    # Expand the truncated description
+    for b in driver.find_elements(By.XPATH,
+            "//button[contains(@aria-label,'see more') or "
+            "contains(normalize-space(.),'see more') or "
+            "contains(normalize-space(.),'Show more')]"):
+        try:
+            if b.is_displayed():
+                driver.execute_script("arguments[0].click();", b)
+                time.sleep(0.5)
+        except (StaleElementReferenceException, WebDriverException):
+            continue
     best = ""
     for el in driver.find_elements(By.XPATH,
-            "//div[contains(@class,'jobs-description') or contains(@class,'description')]"
-            " | //article"):
+            "//div[contains(@class,'jobs-description')] | "
+            "//div[contains(@class,'jobs-box__html-content')] | "
+            "//article | //div[@id='job-details']"):
         try:
             t = el.text.strip()
             if len(t) > len(best):
                 best = t
         except StaleElementReferenceException:
             continue
-    if len(best) < 200:  # fallback: largest text block
+    if len(best) < 300:  # fallback: largest text block that isn't nav
         for el in sorted(driver.find_elements(By.XPATH,
                 "//div[string-length(normalize-space(.))>300]"),
                 key=lambda e: len(e.text), reverse=True)[:3]:
             t = el.text.strip()
             if "My Network" not in t[:100] and len(t) > len(best):
                 best = t; break
-    return best[:6000]
+    return best[:8000]
+
+def linkedin_match_level():
+    """Read LinkedIn Premium's own 'Job match is high/medium/low' + top-applicant
+    signal from the job panel. Returns 'high' | 'medium' | 'top' | 'low' | None."""
+    try:
+        body = driver.find_element(By.TAG_NAME, "body").text.lower()
+    except Exception:
+        return None
+    if ("job match is high" in body
+            or "matches the required qualifications well" in body):
+        return "high"
+    if "you'd be a top applicant" in body or "top applicant" in body:
+        return "top"
+    if ("job match is medium" in body
+            or "matches several of the required qualifications" in body
+            or "may be considered based on your background" in body):
+        return "medium"
+    if "job match is low" in body:
+        return "low"
+    return None
 
 def safe_click(el):
     """Click that survives overlay interception (autocomplete dropdowns etc.).
@@ -122,93 +175,107 @@ def step_through_form(sid):
 
 applied = 0
 seen_sids = set()
-for q in SEARCHES:
+for q, url_tpl in SOURCES:
     if applied >= MAX_APPLY:
         break
-    driver.get(f"https://www.linkedin.com/jobs/search/?keywords={q.replace(' ','%20')}"
-               f"&f_AL=true&sortBy=DD")
-    time.sleep(4)
-    cards = driver.find_elements(By.XPATH, "//a[contains(@href,'/jobs/view/')]")
-    n = len(cards)
-    print(f"[{q}] {n} cards")
-
-    for idx in range(n):
+    for start in (0, 25, 50):  # paginate to reach more jobs
         if applied >= MAX_APPLY:
             break
-        # Re-fetch cards each iteration (DOM changes)
+        driver.get(url_tpl.format(start=start))
+        time.sleep(4)
         cards = driver.find_elements(By.XPATH, "//a[contains(@href,'/jobs/view/')]")
-        if idx >= len(cards):
+        n = len(cards)
+        print(f"[{q} @{start}] {n} cards  (submitted={applied})")
+        if n == 0:
             break
-        card = cards[idx]
-        href = card.get_attribute("href") or ""
-        m = re.search(r"/jobs/view/(\d+)", href)
-        if not m:
-            continue
-        sid = m.group(1)
-        if sid in seen_sids:
-            continue
-        seen_sids.add(sid)
 
-        existing = store.find_job_by_source("linkedin", sid)
-        if existing and existing.get("application_status") in ("SUBMITTED","UNKNOWN","APPLYING"):
-            continue
+        for idx in range(n):
+            if applied >= MAX_APPLY:
+                break
+            # Re-fetch cards each iteration (DOM changes)
+            cards = driver.find_elements(By.XPATH, "//a[contains(@href,'/jobs/view/')]")
+            if idx >= len(cards):
+                break
+            card = cards[idx]
+            href = card.get_attribute("href") or ""
+            m = re.search(r"/jobs/view/(\d+)", href)
+            if not m:
+                continue
+            sid = m.group(1)
+            if sid in seen_sids:
+                continue
+            seen_sids.add(sid)
 
-        try:
-            driver.execute_script("arguments[0].scrollIntoView(true);", card)
-            driver.execute_script("arguments[0].click();", card)
-        except Exception:
-            continue
-        time.sleep(3)
+            existing = store.find_job_by_source("linkedin", sid)
+            if existing and existing.get("application_status") in ("SUBMITTED","UNKNOWN","APPLYING"):
+                continue
 
-        btn, aria = find_easy_apply_button()
-        if not btn:
-            continue  # external / no easy apply
-
-        # Parse "Easy Apply to <TITLE> at <COMPANY>"
-        mt = re.match(r"Easy Apply to (.+?) at (.+)", aria)
-        title = mt.group(1) if mt else "Unknown"
-        company = mt.group(2) if mt else "Unknown"
-        desc = panel_description()
-        score = score_job(title, desc, "")["total"]
-        print(f"  ✅ EASY {score:3d} | {len(desc):4d}ch | {title[:40]} @ {company[:22]}")
-
-        if score < MIN_SCORE:
-            continue
-
-        print(f"\n  ▶ APPLYING: {title} @ {company} (score {score})")
-        conn = get_conn()
-        conn.execute("""INSERT OR IGNORE INTO jobs
-            (portal,source_job_id,canonical_url,title,company,application_method,
-             eligibility_status,application_status,job_hash,match_score)
-            VALUES ('linkedin',?,?,?,?,'EASY_APPLY','ELIGIBLE','NOT_STARTED',?,?)""",
-            (sid, href.split("?")[0], title, company, f"li_{sid}", score))
-        conn.commit(); conn.close()
-        job = store.find_job_by_source("linkedin", sid)
-        store.update_app_status(job["id"], "APPLYING")
-
-        try:
-            btn.click()
-        except Exception as e:
-            print(f"  click failed: {e}")
-            store.update_app_status(job["id"], "FAILED", error=str(e))
-            continue
-        time.sleep(2.5)
-
-        status = step_through_form(sid)
-        store.update_app_status(job["id"], status)
-        if status == "SUBMITTED":
-            applied += 1
-        # Close modal if still open
-        for x in driver.find_elements(By.XPATH, "//button[contains(@aria-label,'Dismiss')]"):
             try:
-                if x.is_displayed(): x.click(); time.sleep(1); break
-            except: pass
-        for d in driver.find_elements(By.XPATH,
-                "//button[normalize-space(.)='Discard']"):
+                driver.execute_script("arguments[0].scrollIntoView(true);", card)
+                driver.execute_script("arguments[0].click();", card)
+            except Exception:
+                continue
+            time.sleep(3)
+
+            btn, aria = find_easy_apply_button()
+            if not btn:
+                continue  # external / no easy apply
+
+            # Parse "Easy Apply to <TITLE> at <COMPANY>"
+            mt = re.match(r"Easy Apply to (.+?) at (.+)", aria)
+            title = mt.group(1) if mt else "Unknown"
+            company = mt.group(2) if mt else "Unknown"
+            desc = panel_description()
+            score = score_job(title, desc, "")["total"]
+            match = linkedin_match_level()
+            # Apply if EITHER our scorer clears the bar OR LinkedIn itself says
+            # this is a strong match ("Job match is high/medium" / top applicant).
+            apply_ok = score >= MIN_SCORE or match in ("high", "medium", "top")
+            mtag = f"LI:{match}" if match else "     "
+            flag = "✅" if apply_ok else "  "
+            print(f"  {flag} {score:3d} {mtag:9s}| {len(desc):4d}ch | {title[:38]} @ {company[:20]}")
+
+            if not apply_ok:
+                continue
+
+            print(f"\n  ▶ APPLYING: {title} @ {company} (score {score}, match {match})")
+            conn = get_conn()
+            conn.execute("""INSERT OR IGNORE INTO jobs
+                (portal,source_job_id,canonical_url,title,company,application_method,
+                 eligibility_status,application_status,job_hash,match_score)
+                VALUES ('linkedin',?,?,?,?,'EASY_APPLY','ELIGIBLE','NOT_STARTED',?,?)""",
+                (sid, href.split("?")[0], title, company, f"li_{sid}", score))
+            conn.commit(); conn.close()
+            job = store.find_job_by_source("linkedin", sid)
+            store.update_app_status(job["id"], "APPLYING")
+
             try:
-                if d.is_displayed(): d.click(); break
-            except: pass
-        print()
+                btn.click()
+            except Exception as e:
+                print(f"  click failed: {e}")
+                store.update_app_status(job["id"], "FAILED", error=str(e))
+                continue
+            time.sleep(2.5)
+
+            try:
+                status = step_through_form(sid)
+            except Exception as e:
+                print(f"  form error: {e}")
+                status = "UNKNOWN"
+            store.update_app_status(job["id"], status)
+            if status == "SUBMITTED":
+                applied += 1
+            # Close modal if still open
+            for x in driver.find_elements(By.XPATH, "//button[contains(@aria-label,'Dismiss')]"):
+                try:
+                    if x.is_displayed(): x.click(); time.sleep(1); break
+                except: pass
+            for d in driver.find_elements(By.XPATH,
+                    "//button[normalize-space(.)='Discard']"):
+                try:
+                    if d.is_displayed(): d.click(); break
+                except: pass
+            print()
 
 print(f"\n{'='*50}\nTOTAL SUBMITTED: {applied}\n{'='*50}")
 driver.quit()
