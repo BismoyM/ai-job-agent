@@ -64,6 +64,8 @@ def _url_exhausted(url: str) -> bool:
 _DEAD_SESSION_MARKERS = (
     "invalid session id", "tab crashed", "no such window",
     "session deleted", "not connected to devtools",
+    "connection refused", "failed to establish a new connection",
+    "max retries exceeded",
 )
 
 
@@ -352,7 +354,7 @@ def _parse_search_body(body: str, title: str) -> list:
         return []
 
     jobs = data.get("jobDetails", [])
-    logger.info("  Naukri: API returned %d/%d jobs for '%s'",
+    logger.info("  Naukri: API returned %s/%s jobs for '%s'",
                 len(jobs), data.get("noOfJobs", "?"), title)
 
     results = []
@@ -857,8 +859,25 @@ def _confirmation_text(driver) -> str:
 
 def _applied_badge_present(driver) -> bool:
     """True if an 'Applied' badge is shown and no fresh apply button remains."""
-    has_apply_btn = bool(driver.find_elements(By.ID, "apply-button"))
-    if has_apply_btn:
+    has_fresh_apply_btn = False
+    apply_like = driver.find_elements(By.ID, "apply-button")
+    apply_like.extend(driver.find_elements(
+        By.XPATH,
+        "//button[contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ',"
+        "'abcdefghijklmnopqrstuvwxyz'),'quick apply') or normalize-space(.)='Apply' "
+        "or contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ',"
+        "'abcdefghijklmnopqrstuvwxyz'),'applied')]"
+    ))
+    for btn in apply_like:
+        try:
+            txt = btn.text.strip().lower()
+            if "applied" in txt:
+                return True
+            if "apply" in txt and "company site" not in txt:
+                has_fresh_apply_btn = True
+        except StaleElementReferenceException:
+            continue
+    if has_fresh_apply_btn:
         return False
     for el in driver.find_elements(
             By.XPATH,
