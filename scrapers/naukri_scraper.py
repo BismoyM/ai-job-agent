@@ -36,6 +36,11 @@ from utils.rate_limiter import RateLimiter, PortalBlocked, RateLimitExceeded
 import db.store as store
 from utils.state_machine import AppStatus, AppMethod, JobState, can_apply
 
+try:  # optional NVIDIA NIM LLM — fail-safe, never required
+    from utils import llm as _llm
+except Exception:  # noqa: BLE001
+    _llm = None
+
 logger = logging.getLogger(__name__)
 
 PORTAL = "naukri"
@@ -958,8 +963,13 @@ _NAUKRI_LABEL_MAP = [
 ]
 
 
-def _naukri_answer_for_label(label_text: str):
-    """Return the answer for a label fragment, or None if uncertain / policy blocks it."""
+def _naukri_answer_for_label(label_text: str, options=None):
+    """Return the answer for a label fragment, or None if uncertain / policy blocks it.
+
+    1. Try the deterministic profile map (fast, exact).
+    2. Fall back to the NVIDIA NIM LLM for unmapped, non-sensitive questions —
+       grounded in the CV. Sensitive fields (CTC/notice/visa/…) always stay blank.
+    """
     lt = label_text.lower().strip()
     for keys, profile_key in _NAUKRI_LABEL_MAP:
         if any(k in lt for k in keys):
@@ -967,6 +977,18 @@ def _naukri_answer_for_label(label_text: str):
                 logger.info("  Naukri form: MANUAL_REVIEW (not set) for %r", lt[:60])
                 return None
             return _NAUKRI_PROFILE[profile_key] or None
+
+    # Unmapped question → ask the LLM (guardrailed: returns None for sensitive).
+    if _llm is not None and lt:
+        try:
+            if _llm.is_sensitive(lt):
+                return None
+            ans = _llm.answer_question(label_text, options=options)
+            if ans:
+                logger.info("  Naukri form: LLM answered %r → %r", lt[:50], str(ans)[:50])
+                return ans
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("  Naukri form LLM fallback failed: %s", exc)
     return None
 
 
