@@ -38,6 +38,11 @@ from utils.rate_limiter import RateLimiter, PortalBlocked, RateLimitExceeded
 import db.store as store
 from utils.state_machine import AppStatus, JobState
 
+try:
+    from utils import llm
+except Exception:  # LLM is optional — never break the scraper if it's missing
+    llm = None
+
 logger = logging.getLogger(__name__)
 
 PORTAL = "linkedin"
@@ -835,9 +840,24 @@ def _pick_experience_option(option_texts, target=_EXP_YEARS):
     return best
 
 
+def _llm_answer(label, options=None):
+    """Safe wrapper around the optional LLM. Returns an answer string or None.
+    Never called for sensitive labels."""
+    if not llm or not getattr(llm, "available", lambda: False)():
+        return None
+    if _is_sensitive(label):
+        return None
+    try:
+        return llm.answer_question(label, options=options)
+    except Exception:
+        return None
+
+
 def _fill_unanswered_required(driver):
     """Fallback pass: fill remaining REQUIRED screening fields with safe defaults
-    so multi-step Easy Apply forms can complete. Sensitive fields are skipped."""
+    so multi-step Easy Apply forms can complete. Sensitive fields are skipped.
+    Free-text questions are answered by the LLM (grounded in the CV) when
+    available; otherwise a numeric default is used."""
     filled = False
     # Numeric / experience text inputs still empty -> 5 (typical SDET default)
     for field in driver.find_elements(By.CSS_SELECTOR,
@@ -859,7 +879,36 @@ def _fill_unanswered_required(driver):
             ftype = field.get_attribute("type")
             if ftype == "number" or any(k in ll for k in
                     ["how many", "years", "experience", "rate", "scale", "number of"]):
-                _fill_text_field(field, "5")
+                # Prefer an LLM number for experience-style questions, else default 5
+                ans = _llm_answer(label) if ftype != "number" else None
+                num = None
+                if ans:
+                    mnum = re.search(r"\d+", ans)
+                    num = mnum.group(0) if mnum else None
+                _fill_text_field(field, num or "5")
+                filled = True
+            elif label.strip():
+                # Free-text screening question -> grounded LLM answer
+                ans = _llm_answer(label)
+                if ans:
+                    _fill_text_field(field, ans)
+                    filled = True
+        except (WebDriverException, StaleElementReferenceException):
+            continue
+
+    # Textareas (cover-letter / "why interested" style) -> grounded LLM answer
+    for area in driver.find_elements(By.TAG_NAME, "textarea"):
+        try:
+            if not area.is_displayed() or not area.is_enabled():
+                continue
+            if (area.get_attribute("value") or "").strip():
+                continue
+            label = _label_for(driver, area)
+            if _is_sensitive(label):
+                continue
+            ans = _llm_answer(label or "Why are you a good fit for this role?")
+            if ans:
+                _fill_text_field(area, ans)
                 filled = True
         except (WebDriverException, StaleElementReferenceException):
             continue
@@ -913,7 +962,11 @@ def _fill_unanswered_required(driver):
             if _looks_like_experience(label, real):
                 picked = _pick_experience_option(real)
             else:
-                picked = next((t for t in real if t.lower() == "yes"), real[0])
+                # Let the LLM choose the best option for real questions; fall
+                # back to 'Yes' / first option when unavailable.
+                picked = _llm_answer(label, options=real) if label.strip() else None
+                if not picked:
+                    picked = next((t for t in real if t.lower() == "yes"), real[0])
             if picked:
                 s.select_by_visible_text(picked)
                 filled = True

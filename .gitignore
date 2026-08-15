@@ -11,3 +11,4 @@ __pycache__/
 tests/.artifacts/
 db/*.db-shm
 db/*.db-wal
+config/cv_text.txt

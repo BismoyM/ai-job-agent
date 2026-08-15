@@ -15,6 +15,10 @@ from selenium.common.exceptions import (StaleElementReferenceException,
 from scrapers.linkedin_scraper import (build_driver, login, _fill_form_page,
                                        _confirmation_text, _capture_evidence)
 from utils.scorer import score_job
+try:
+    from utils import llm
+except Exception:
+    llm = None
 from db import store
 from db.store import get_conn
 
@@ -249,20 +253,31 @@ while si < len(SOURCES) and applied < MAX_APPLY:
                 # Apply if EITHER our scorer clears the bar OR LinkedIn itself says
                 # this is a strong match ("Job match is high/medium" / top applicant).
                 apply_ok = score >= MIN_SCORE or match in ("high", "medium", "top")
+                # For borderline rejects, ask the LLM for a semantic fit score —
+                # rescues good matches the keyword scorer underrates.
+                llm_score = None
+                if not apply_ok and llm and llm.available():
+                    r = llm.score_match(title, desc)
+                    if r:
+                        llm_score, _reason = r
+                        if llm_score >= MIN_SCORE:
+                            apply_ok = True
+                shown = max(score, llm_score or 0)
                 mtag = f"LI:{match}" if match else "     "
+                ltag = f"AI:{llm_score}" if llm_score is not None else ""
                 flag = "✅" if apply_ok else "  "
-                print(f"  {flag} {score:3d} {mtag:9s}| {len(desc):4d}ch | {title[:38]} @ {company[:20]}")
+                print(f"  {flag} {shown:3d} {mtag:9s}{ltag:7s}| {len(desc):4d}ch | {title[:34]} @ {company[:18]}")
 
                 if not apply_ok:
                     continue
 
-                print(f"\n  ▶ APPLYING: {title} @ {company} (score {score}, match {match})")
+                print(f"\n  ▶ APPLYING: {title} @ {company} (score {score}, ai {llm_score}, match {match})")
                 conn = get_conn()
                 conn.execute("""INSERT OR IGNORE INTO jobs
                     (portal,source_job_id,canonical_url,title,company,application_method,
                      eligibility_status,application_status,job_hash,match_score)
                     VALUES ('linkedin',?,?,?,?,'EASY_APPLY','ELIGIBLE','NOT_STARTED',?,?)""",
-                    (sid, href.split("?")[0], title, company, f"li_{sid}", score))
+                    (sid, href.split("?")[0], title, company, f"li_{sid}", shown))
                 conn.commit(); conn.close()
                 job = store.find_job_by_source("linkedin", sid)
                 store.update_app_status(job["id"], "APPLYING")
