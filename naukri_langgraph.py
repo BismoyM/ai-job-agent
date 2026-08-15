@@ -63,9 +63,15 @@ logger = logging.getLogger("naukri_langgraph")
 
 PORTAL = "naukri"
 MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct")
+CV_PATH = os.getenv("CV_PATH", "")
 LLM_PROMOTE_MIN = 55          # semantic score needed to rescue a LOW_SCORE job
 RESCORE_CAP = 160             # max stale rows to re-score per run (bounds time)
 MIN_DESC_FOR_LLM = 180        # only trust the LLM when the JD is substantive
+
+try:
+    import external_apply as _ext
+except Exception:  # noqa: BLE001
+    _ext = None
 
 # Non-serialisable handles live at module scope; the graph State stays lightweight.
 _CTX: dict = {"driver": None, "limiter": None, "chat": None}
@@ -84,7 +90,9 @@ class AgentState(TypedDict):
     dry_run: bool
     daily_portal_max: int
     daily_total_max: int
-    queue: List[int]            # job_ids left to attempt
+    queue: List[int]            # one-click job_ids left to attempt
+    ext_queue: List[int]        # external (company-site) job_ids to attempt
+    ext_loaded: bool
     logged_in: bool
     note: str
 
@@ -397,14 +405,96 @@ def n_apply(state: AgentState) -> AgentState:
     return state
 
 
+def _external_queue() -> List[int]:
+    """Eligible external (company-site) jobs to try, not yet attempted."""
+    conn = store.get_conn()
+    rows = conn.execute(
+        "SELECT id FROM jobs WHERE portal=? AND application_method='EXTERNAL' "
+        "AND application_status IN ('NOT_STARTED','MANUAL_REVIEW') "
+        "AND eligibility_status='ELIGIBLE' "
+        "AND COALESCE(last_error,'') NOT LIKE 'external attempted%' "
+        "ORDER BY match_score DESC", (PORTAL,)).fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def n_external(state: AgentState) -> AgentState:
+    """Attempt ONE external 'Apply on company site' job (best-effort, guarded)."""
+    if not state.get("ext_loaded"):
+        state["ext_queue"] = _external_queue() if _ext is not None else []
+        state["ext_loaded"] = True
+        logger.info("🌐 external phase: %d company-site jobs to try.",
+                    len(state["ext_queue"]))
+    if not state["ext_queue"] or _ext is None:
+        return state
+    if store.daily_limit_reached(PORTAL, state["daily_portal_max"],
+                                 state["daily_total_max"]):
+        state["ext_queue"] = []
+        return state
+    driver, run_id = _CTX["driver"], state["run_id"]
+    jid = state["ext_queue"].pop(0)
+    detail = _job_detail(jid)
+    if not detail:
+        return state
+    # Load the Naukri job page so the external button is present.
+    try:
+        driver.get(detail["canonical_url"] or detail["url"])
+        time.sleep(2.5)
+    except Exception:  # noqa: BLE001
+        return state
+    if state["dry_run"]:
+        logger.info("DRY RUN: would external-apply → %s @ %s",
+                    detail["title"], detail["company"])
+        return state
+    try:
+        status, conf, evidence, ext_url = _ext.attempt_external_apply(
+            driver, detail, CV_PATH, capture_evidence=nk._capture_evidence)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("external apply crashed #%s: %s", jid, e)
+        status, conf, evidence, ext_url = "MANUAL_REVIEW", "", None, ""
+
+    if status == "SUBMITTED":
+        store.record_application(jid, PORTAL, "SUBMITTED", run_id=run_id,
+                                 submitted_at=store.utcnow_iso(),
+                                 evidence_path=evidence, confirmation_text=conf)
+        store.update_job_application_state(
+            jid, application_status="SUBMITTED",
+            application_submitted_at=store.utcnow_iso(),
+            verification_status="VERIFIED")
+        store.update_job_state(jid, JobState.DONE.value)
+        store.increment_daily(PORTAL)
+        state["applied"] += 1
+        logger.info("✅ [%d/%d] Naukri EXTERNAL SUBMITTED: %s @ %s",
+                    state["applied"], state["target"], detail["title"], detail["company"])
+    else:
+        # Save the resolved external URL so the user can finish in one click.
+        note = f"external attempted; apply at: {ext_url}" if ext_url else \
+            "external attempted; url not resolved"
+        conn = store.get_conn()
+        conn.execute("UPDATE jobs SET application_status='MANUAL_REVIEW', "
+                     "last_error=? WHERE id=?", (note[:250], jid))
+        conn.commit(); conn.close()
+        logger.info("  🌐 external → MANUAL_REVIEW: %s (%s)",
+                    detail["title"], (ext_url or "")[:60])
+    return state
+
+
 def _route_after_apply(state: AgentState) -> str:
     if not state["logged_in"]:
         return "end"
     if state["applied"] >= state["target"]:
         return "end"
-    if not state["queue"]:
+    if state["queue"]:
+        return "apply"
+    return "external"   # one-click queue drained → try company-site jobs
+
+
+def _route_after_external(state: AgentState) -> str:
+    if state["applied"] >= state["target"]:
         return "end"
-    return "apply"
+    if state.get("ext_queue"):
+        return "external"
+    return "end"
 
 
 def _route_after_login(state: AgentState) -> str:
@@ -419,10 +509,14 @@ def build_graph():
     g.add_node("login", n_login)
     g.add_node("grow", n_grow_pool)
     g.add_node("apply", n_apply)
+    g.add_node("external", n_external)
     g.set_entry_point("login")
     g.add_conditional_edges("login", _route_after_login, {"grow": "grow", "end": END})
     g.add_edge("grow", "apply")
-    g.add_conditional_edges("apply", _route_after_apply, {"apply": "apply", "end": END})
+    g.add_conditional_edges("apply", _route_after_apply,
+                            {"apply": "apply", "external": "external", "end": END})
+    g.add_conditional_edges("external", _route_after_external,
+                            {"external": "external", "end": END})
     return g.compile()
 
 
@@ -438,10 +532,11 @@ def run(target: int = 50, headless: bool = False, dry_run: bool = False,
         "target": target, "applied": 0, "promoted": 0, "errors": 0,
         "run_id": run_id, "headless": headless, "dry_run": dry_run,
         "daily_portal_max": daily_portal_max, "daily_total_max": daily_total_max,
-        "queue": [], "logged_in": False, "note": "",
+        "queue": [], "ext_queue": [], "ext_loaded": False,
+        "logged_in": False, "note": "",
     }
-    # Allow enough supersteps for a long apply loop.
-    final = graph.invoke(init, config={"recursion_limit": target * 4 + 50})
+    # Allow enough supersteps for a long apply loop (one-click + external).
+    final = graph.invoke(init, config={"recursion_limit": target * 6 + 80})
     logger.info("🏁 done: applied=%d promoted=%d errors=%d",
                 final["applied"], final["promoted"], final["errors"])
     try:
