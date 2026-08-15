@@ -896,13 +896,14 @@ def _applied_badge_present(driver) -> bool:
     return False
 
 
-def _verify_submission(driver, timeout: float = 8.0):
+def _verify_submission(driver, timeout: float = 8.0, job_url: str = None):
     """Wait up to ``timeout`` seconds for a positive submission signal.
 
     Returns (confirmation_text, ""). Success signals, in order:
       * a confirmation phrase in the page,
-      * URL change to a confirmation page,
-      * absence of #apply-button + presence of an 'Applied' badge.
+      * URL change to a confirmation / recommended-jobs page,
+      * absence of #apply-button + presence of an 'Applied' badge,
+      * (authoritative) reloading ``job_url`` shows Naukri's 'Applied' badge.
     Returns ("", "") if none appears — caller must treat this as UNKNOWN.
     """
     start_url = ""
@@ -920,11 +921,24 @@ def _verify_submission(driver, timeout: float = 8.0):
         except WebDriverException:
             cur = start_url
         if cur != start_url and any(
-                k in cur.lower() for k in ("applied", "confirm", "success", "thankyou")):
-            return "application submitted", ""
+                k in cur.lower() for k in ("applied", "confirm", "success",
+                                            "thankyou", "recommendedjobs")):
+            # Redirected to a post-apply page — confirm via the job page badge.
+            break
         if _applied_badge_present(driver):
             return "applied", ""
         time.sleep(0.6)
+
+    # Authoritative check: reload the original job page and read the persistent
+    # 'Applied' badge (Naukri's own record). This is the source of truth.
+    if job_url:
+        try:
+            driver.get(job_url)
+            time.sleep(2.5)
+            if _applied_badge_present(driver):
+                return "applied (verified via Applied badge)", ""
+        except WebDriverException:
+            pass
     return "", ""
 
 
@@ -1108,29 +1122,52 @@ def attempt_apply(driver, job_detail: dict):
             logger.info("  apply_attempt: button says 'company site' → FAILED (external)")
             return "FAILED", "", None, "external"
 
+        job_page_url = job_detail.get("canonical_url") or job_detail.get("url") \
+            or driver.current_url
         apply_btn.click()
         time.sleep(2.5)
 
-        # Fill any additional questions that appear after clicking Apply
+        # Case 1: "Quick apply" applies instantly and redirects to the
+        # recommended-jobs / "Similar opportunities" page. That redirect IS the
+        # success signal — confirm authoritatively by reloading the job page and
+        # reading Naukri's persistent 'Applied' badge.
+        cur = ""
+        try:
+            cur = driver.current_url.lower()
+        except WebDriverException:
+            pass
+        if any(k in cur for k in ("recommendedjobs", "similar", "mnjuser")):
+            conf, _ = _verify_submission(driver, timeout=6.0, job_url=job_page_url)
+            evidence = _capture_evidence(driver, source_id)
+            if conf:
+                logger.info("✅ Naukri submitted (quick apply): %s @ %s",
+                            job_detail["title"], job_detail["company"])
+                return "SUBMITTED", conf, evidence, None
+
+        # Case 2: a chatbot / multi-step form appeared — fill and advance it.
         _fill_naukri_form(driver)
         time.sleep(1)
-
-        # Confirm / submit if a chatbot or multi-step form appeared
         for _ in range(4):
-            # Try to find and click any "Apply" / "Submit" / "Confirm" button
+            # Only click apply/submit controls INSIDE the apply modal/chatbot,
+            # never generic "quick apply" buttons on recommended-job cards.
             for xpath in [
-                "//button[normalize-space(.)='Apply']",
-                "//button[contains(translate(normalize-space(.),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'quick apply')]",
+                "//*[contains(@class,'chatbot') or contains(@class,'apply-modal') "
+                "or contains(@class,'applyWrapper')]"
+                "//button[normalize-space(.)='Submit' or normalize-space(.)='Save' "
+                "or normalize-space(.)='Confirm' or normalize-space(.)='Apply']",
+                "//div[contains(@class,'sendMsg') or contains(@class,'sendMsgbtn')]",
                 "//button[normalize-space(.)='Submit']",
                 "//button[normalize-space(.)='Confirm']",
-                "//button[contains(@class,'apply')]",
             ]:
                 btns = driver.find_elements(By.XPATH, xpath)
                 for btn in btns:
                     if btn.is_displayed() and btn.is_enabled():
                         _fill_naukri_form(driver)
                         time.sleep(0.5)
-                        btn.click()
+                        try:
+                            btn.click()
+                        except WebDriverException:
+                            continue
                         time.sleep(2)
                         break
 
@@ -1142,8 +1179,8 @@ def attempt_apply(driver, job_detail: dict):
                 return "SUBMITTED", conf, evidence, None
             time.sleep(1)
 
-        # Final verification: wait up to 8s for an explicit success signal.
-        conf, _ = _verify_submission(driver, timeout=8.0)
+        # Final verification: reload the job page and read the 'Applied' badge.
+        conf, _ = _verify_submission(driver, timeout=8.0, job_url=job_page_url)
         evidence = _capture_evidence(driver, source_id)
         if conf:
             logger.info("✅ Naukri submitted (verified): %s @ %s",
