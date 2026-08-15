@@ -25,6 +25,12 @@ _API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 _BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 _MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct").strip()
 
+# Optional second provider: GLM (Zhipu AI) via OpenRouter, OpenAI-compatible.
+# Used automatically as a fallback whenever NIM is unavailable or errors.
+_GLM_KEY = os.getenv("GLM_KEY", "").strip()
+_GLM_BASE_URL = os.getenv("GLM_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+_GLM_MODEL = os.getenv("GLM_MODEL", "z-ai/glm-4.5-air").strip()
+
 # Disable the LLM after this many consecutive failures (avoids stalling a run).
 _MAX_FAILS = 4
 _fails = 0
@@ -41,7 +47,7 @@ _SENSITIVE = [
 
 
 def available():
-    return bool(_API_KEY) and _fails < _MAX_FAILS
+    return bool(_API_KEY or _GLM_KEY) and _fails < _MAX_FAILS
 
 
 def is_sensitive(text):
@@ -73,33 +79,56 @@ def _candidate_profile(max_chars=3500):
     return "\n\n".join(parts)
 
 
-def _chat(messages, max_tokens=256, temperature=0.2, timeout=25):
-    """Low-level call. Returns assistant text or None on any failure."""
-    global _fails
-    if not available():
-        return None
+def _post(base_url, api_key, model, messages, max_tokens, temperature, timeout,
+          extra_headers=None):
+    """Single OpenAI-compatible chat call. Returns text or None on any failure."""
     body = json.dumps({
-        "model": _MODEL,
+        "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": 0.9,
     }).encode()
-    req = urllib.request.Request(
-        _BASE_URL + "/chat/completions", data=body,
-        headers={"Authorization": "Bearer " + _API_KEY,
-                 "Content-Type": "application/json",
-                 "Accept": "application/json"},
-        method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode())
-        _fails = 0
-        return (data["choices"][0]["message"]["content"] or "").strip()
-    except Exception as e:
-        _fails += 1
-        print(f"  [llm] call failed ({str(e)[:70]}) — fails={_fails}")
+    headers = {"Authorization": "Bearer " + api_key,
+               "Content-Type": "application/json",
+               "Accept": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(base_url + "/chat/completions", data=body,
+                                 headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode())
+    return (data["choices"][0]["message"]["content"] or "").strip()
+
+
+def _chat(messages, max_tokens=256, temperature=0.2, timeout=25):
+    """Low-level call. Tries NIM first, then GLM (OpenRouter) as fallback.
+
+    Returns assistant text or None only if every configured provider fails.
+    """
+    global _fails
+    if not available():
         return None
+    providers = []
+    if _API_KEY:
+        providers.append(("NIM", _BASE_URL, _API_KEY, _MODEL, None))
+    if _GLM_KEY:
+        providers.append(("GLM", _GLM_BASE_URL, _GLM_KEY, _GLM_MODEL,
+                          {"HTTP-Referer": "https://github.com/job-agent",
+                           "X-Title": "job-agent"}))
+    last_err = None
+    for name, base, key, model, extra in providers:
+        try:
+            out = _post(base, key, model, messages, max_tokens, temperature,
+                        timeout, extra_headers=extra)
+            _fails = 0
+            return out
+        except Exception as e:  # noqa: BLE001
+            last_err = f"{name}: {str(e)[:60]}"
+            continue
+    _fails += 1
+    print(f"  [llm] all providers failed ({last_err}) — fails={_fails}")
+    return None
 
 
 def answer_question(question, options=None, max_len=280):

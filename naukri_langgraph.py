@@ -106,26 +106,30 @@ def _get_chat() -> Optional[ChatNVIDIA]:
 
 
 def _semantic_score(title: str, description: str) -> Optional[tuple]:
-    """(score 0-100, reason) via LangChain ChatNVIDIA, grounded in the CV."""
+    """(score 0-100, reason) via LangChain ChatNVIDIA, grounded in the CV.
+
+    Falls back to the multi-provider utils.llm (NIM→GLM) if ChatNVIDIA errors.
+    """
     chat = _get_chat()
-    if chat is None:
-        return None
-    system = (
-        "You are a technical recruiter scoring how well a candidate fits a job. "
-        "Score 0-100 using ONLY skills/experience overlap; be realistic. Reply "
-        "as compact JSON: {\"score\": <int 0-100>, \"reason\": \"<=12 words\"}.\n\n"
-        + _llm._candidate_profile())
-    user = f"JOB TITLE: {title}\n\nJOB DESCRIPTION:\n{(description or '')[:3500]}"
-    try:
-        out = chat.invoke(
-            [{"role": "system", "content": system},
-             {"role": "user", "content": user}]).content or ""
-        blob = out[out.find("{"):out.rfind("}") + 1]
-        d = json.loads(blob)
-        return int(max(0, min(100, d.get("score", 0)))), str(d.get("reason", ""))[:80]
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("semantic score failed: %s", exc)
-        return None
+    if chat is not None:
+        system = (
+            "You are a technical recruiter scoring how well a candidate fits a job. "
+            "Score 0-100 using ONLY skills/experience overlap; be realistic. Reply "
+            "as compact JSON: {\"score\": <int 0-100>, \"reason\": \"<=12 words\"}.\n\n"
+            + _llm._candidate_profile())
+        user = f"JOB TITLE: {title}\n\nJOB DESCRIPTION:\n{(description or '')[:3500]}"
+        try:
+            out = chat.invoke(
+                [{"role": "system", "content": system},
+                 {"role": "user", "content": user}]).content or ""
+            blob = out[out.find("{"):out.rfind("}") + 1]
+            d = json.loads(blob)
+            return (int(max(0, min(100, d.get("score", 0)))),
+                    str(d.get("reason", ""))[:80])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ChatNVIDIA score failed, falling back to GLM/NIM: %s", exc)
+    # Fallback: utils.llm.score_match tries NIM then GLM (OpenRouter).
+    return _llm.score_match(title, description)
 
 
 # --------------------------------------------------------------------------- #
