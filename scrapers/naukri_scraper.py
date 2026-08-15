@@ -90,16 +90,28 @@ BASE_URL = "https://www.naukri.com"
 EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs", "evidence")
 
 JOB_TITLES = [
-    "Network Test Engineer",
+    # ---- Priority 1: Networking QA / test automation ----
     "Network QA Engineer",
     "Network Automation Engineer",
-    "Network Security Test Engineer",
+    "Network Test Engineer",
+    "Network Test Automation Engineer",
     "Network Validation Engineer",
+    "Network Protocol Test Engineer",
+    "Network Infrastructure Test Engineer",
+    "SDET networking",
+    "Network Verification Engineer",
+    "Data Center Network Test Engineer",
+    # ---- Priority 2: Network security / cybersecurity ----
+    "Network Security Test Engineer",
     "Security Test Engineer",
     "Security QA Engineer",
-    "Network Protocol Test Engineer",
-    "SDET networking",
-    "Network Infrastructure Test Engineer",
+    "Cyber Security Test Engineer",
+    "Security Automation Engineer",
+    "Firewall Test Engineer",
+    "Penetration Testing Engineer",
+    "Network Security Engineer",
+    "Cybersecurity Engineer",
+    "Security Validation Engineer",
 ]
 
 CONFIRM_PHRASES = [

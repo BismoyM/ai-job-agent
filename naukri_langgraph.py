@@ -114,8 +114,12 @@ def _semantic_score(title: str, description: str) -> Optional[tuple]:
     if chat is not None:
         system = (
             "You are a technical recruiter scoring how well a candidate fits a job. "
-            "Score 0-100 using ONLY skills/experience overlap; be realistic. Reply "
-            "as compact JSON: {\"score\": <int 0-100>, \"reason\": \"<=12 words\"}.\n\n"
+            "Score 0-100 using ONLY skills/experience overlap; be realistic. "
+            "PRIORITISE the candidate's domain: networking QA/test-automation first, "
+            "then network security / cybersecurity. Score clearly networking- or "
+            "security-focused roles higher; score generic/unrelated roles (pure "
+            "frontend, data science, non-tech) lower even if some keywords overlap. "
+            "Reply as compact JSON: {\"score\": <int 0-100>, \"reason\": \"<=12 words\"}.\n\n"
             + _llm._candidate_profile())
         user = f"JOB TITLE: {title}\n\nJOB DESCRIPTION:\n{(description or '')[:3500]}"
         try:
