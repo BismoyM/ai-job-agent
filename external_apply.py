@@ -795,17 +795,12 @@ def attempt_external_apply(driver, job_detail, cv_path, capture_evidence=None):
             return _finish("MANUAL_REVIEW", "", ev)
 
     if login_walled:
-        # Try to auto-create an account and verify via email, then continue.
-        registered = False
-        try:
-            registered = _attempt_registration(driver, ats_dom)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("  external registration error: %s", e)
-        if not registered:
-            logger.info("  external: login-walled ATS (%s) → MANUAL_REVIEW (url saved)", low[:60])
-            ev = capture_evidence(driver, source_id) if capture_evidence else None
-            return _finish("MANUAL_REVIEW", "", ev)
-        # else fall through to fill the application form now that we're in.
+        # Enterprise ATS (Workday/Taleo/iCIMS/SuccessFactors) require a full
+        # account + email-link verification + long multi-step wizard that generic
+        # automation can't reliably complete. Save the URL for one-click manual.
+        logger.info("  external: login-walled ATS (%s) → MANUAL_REVIEW (url saved)", ats_dom)
+        ev = capture_evidence(driver, source_id) if capture_evidence else None
+        return _finish("MANUAL_REVIEW", "", ev)
 
     # Try to fill and submit a standard form.
     try:
