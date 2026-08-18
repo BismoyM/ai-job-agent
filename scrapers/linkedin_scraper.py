@@ -1376,6 +1376,11 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                     detail["title"][:60]
                 )
                 if _should_enrich:
+                    # The f_AL=true search filter guarantees Easy Apply. Preserve that
+                    # across the detail-page merge below — scrape_job_details' button
+                    # detection is fragile (side-panel / late render) and must NOT
+                    # downgrade a filter-confirmed Easy Apply job to EXTERNAL.
+                    _card_easy = detail.get("easy_apply", False)
                     try:
                         full_detail = scrape_job_details(driver, url, limiter)
                         if full_detail and full_detail.get("description"):
@@ -1385,6 +1390,8 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                             if not full_detail.get("company"):
                                 full_detail["company"] = detail["company"]
                             detail.update(full_detail)
+                            if _card_easy:
+                                detail["easy_apply"] = True
                             result = score_job(detail["title"], detail["description"], detail["location"])
                     except (PortalBlocked, RateLimitExceeded) as e:
                         logger.warning("LinkedIn stopping on detail (%s)", e)
