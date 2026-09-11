@@ -399,6 +399,52 @@ def _automation_fit(text):
     return min(15, score), sorted(set(matched))
 
 
+# Core SDET / QA-automation fit (max 20) — evidence of the candidate's must-have
+# skills (Python, test frameworks, UI + API automation, CI/CD, framework design).
+# This is deliberately NOT one of the seven scoring dimensions: the
+# networking-weighted `total` is left unchanged so network/security roles keep
+# outranking generic SDET/QA. It is a separate signal used only in the decision
+# branches so that genuine SDET/QA-automation roles (the candidate's actual
+# profile) qualify to auto-apply on their own merits. Only real test roles earn
+# it — the tier / test-term / seniority guards live in `score_job`.
+def _core_sdet_fit(text, tier, is_junior):
+    if tier >= 4 or is_junior:
+        return 0, []
+    score = 0
+    matched = []
+    if _matches(text, ["python"]):
+        score += 4
+        matched.append("python")
+    elif _matches(text, ["java", "c#", "javascript", "typescript", "golang"]):
+        score += 2
+        matched.append("programming")
+    tf = _matches(text, ["pytest", "unittest", "testng", "junit", "robot framework",
+                         "nunit", "mocha", "jest", "cucumber"])
+    if tf:
+        score += 4
+        matched.extend(tf[:2])
+    ui = _matches(text, ["selenium", "playwright", "cypress", "appium", "webdriver"])
+    if ui:
+        score += 3
+        matched.extend(ui[:2])
+    api = _matches(text, ["rest assured", "restassured", "postman", "api automation",
+                          "api testing", "rest api", "graphql"])
+    if api:
+        score += 3
+        matched.extend(api[:2])
+    if _matches(text, ["ci/cd", "cicd", "jenkins", "gitlab ci", "github actions", "circleci"]):
+        score += 2
+        matched.append("ci/cd")
+    if _matches(text, ["sdet", "test framework", "automation framework",
+                       "test automation framework", "framework design"]):
+        score += 3
+        matched.append("sdet/framework")
+    if _matches(text, ["docker", "kubernetes", "aws", "azure", "gcp"]):
+        score += 1
+        matched.append("cloud/containers")
+    return min(20, score), sorted(set(matched))
+
+
 def _geography(text):
     is_remote = "remote" in text
     is_hybrid = "hybrid" in text
@@ -522,6 +568,8 @@ def score_job(title, description, location="", experience_text=""):
     career_sc = _career_fit(tier, domain_sc, sec_sc)
     # networking_fit kept for backwards-compat alias only
     net_sc, net_matched = _networking_fit(text)
+    # Core SDET/QA-automation signal (not a scoring dimension — see _core_sdet_fit).
+    core_sc, core_matched = _core_sdet_fit(text, tier, is_junior)
 
     dimensions = {
         "domain_score":        {"score": domain_sc, "max": 40, "matched": domain_matched},
@@ -553,6 +601,19 @@ def score_job(title, description, location="", experience_text=""):
     if not _has_test_terms and not (_strong_domain and _has_validate):
         rejection_reasons.append("no_test_qa_terms")
 
+    # Core SDET/QA-automation eligibility: a genuine test/SDET/automation role
+    # (tier<=3, not junior, real test terms) backed by strong core-skill evidence
+    # qualifies to auto-apply on its own merits. Networking/security stays the
+    # primary ranking signal (higher `total`/priority) but is no longer a hard
+    # gate — this aligns the scorer with profile.json (SDET skills are must-have,
+    # networking is nice-to-have).
+    _is_core_sdet = (
+        not rejection_reasons
+        and not is_junior
+        and _has_test_terms
+        and ((tier <= 2 and core_sc >= 10) or (tier == 3 and core_sc >= 13))
+    )
+
     # --- priority label ---
     # Networking/security domain score is the PRIMARY signal.
     # A strong network test role (no security) must rank above generic SDET.
@@ -561,7 +622,7 @@ def score_job(title, description, location="", experience_text=""):
     # P2: good networking/security with manual+auto mix
     # P3: SDET/QA with meaningful network overlap
     # P4: generic QA/SDET, low network relevance
-    if rejection_reasons or total < 25:
+    if rejection_reasons or (total < 25 and not _is_core_sdet):
         priority = "REJECT"
     elif tier == 1 and domain_sc == 40 and loc_sc >= 5:
         priority = "P0"   # Perfect domain + outside India remote = highest priority
@@ -571,6 +632,8 @@ def score_job(title, description, location="", experience_text=""):
         priority = "P1"   # Strong networking domain (security is bonus, not required)
     elif total >= 60 and (domain_sc >= 20 or sec_sc >= 10):
         priority = "P2"   # Good: solid networking or security QA
+    elif _is_core_sdet:
+        priority = "P2" if core_sc >= 14 else "P3"   # Strong SDET/QA-automation match
     elif total >= 55:
         priority = "P3"   # Fallback: some network overlap
     elif total >= 45:
@@ -588,6 +651,10 @@ def score_job(title, description, location="", experience_text=""):
     elif tier == 1 and domain_sc >= 35 and loc_sc >= 3:
         eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
     elif tier == 1 and domain_sc >= 35 and loc_sc >= 1:
+        eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
+    elif _is_core_sdet:
+        # Genuine SDET/QA-automation role — apply on core-skill merit even when the
+        # networking-weighted `total` is low (candidate's profile is SDET-first).
         eligibility, apply_decision = "ELIGIBLE", "AUTO_APPLY"
     elif total >= AUTO_APPLY_MIN:
         # 50%+ match → auto-apply (domain check removed to widen net)

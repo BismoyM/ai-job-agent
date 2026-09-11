@@ -112,6 +112,13 @@ JOB_TITLES = [
     "Network Security Engineer",
     "Cybersecurity Engineer",
     "Security Validation Engineer",
+    # ---- Priority 3: Core SDET / QA-automation (candidate's primary profile) ----
+    "SDET",
+    "Software Development Engineer in Test",
+    "QA Automation Engineer",
+    "Test Automation Engineer",
+    "Python Automation Engineer",
+    "Automation Test Engineer",
 ]
 
 CONFIRM_PHRASES = [
@@ -425,6 +432,18 @@ def _parse_search_body(body: str, title: str) -> list:
 
 def _dom_search_results(driver, title: str) -> list:
     logger.warning("  Naukri: fetch interceptor missed API call for '%s', falling back to DOM", title)
+    # Detect anti-bot / captcha pages — they render no job links
+    try:
+        page_text = (driver.title + " " + driver.page_source[:3000]).lower()
+        if any(s in page_text for s in
+               ["captcha", "verify you are", "access denied", "are you a robot",
+                "unusual traffic", "security check", "blocked"]):
+            logger.warning("  Naukri: anti-bot/captcha page detected — stopping portal")
+            raise PortalBlocked("Naukri anti-bot page on DOM fallback")
+    except PortalBlocked:
+        raise
+    except Exception:
+        pass
     all_anchors = driver.find_elements(By.TAG_NAME, "a")
     seen_hrefs = set()
     dom_results = []
@@ -446,8 +465,18 @@ def _dom_search_results(driver, title: str) -> list:
 def _search_jobs_page(driver, title: str, limiter: RateLimiter, page: int) -> list:
     url = _search_url(title, page)
 
-    # Install interceptor BEFORE the page loads so it captures the initial API call
-    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": _FETCH_INTERCEPTOR})
+    # Remove any previously registered interceptor to prevent script accumulation
+    # across search terms (Page.addScriptToEvaluateOnNewDocument is additive).
+    _prev_id = getattr(driver, "_naukri_interceptor_id", None)
+    if _prev_id:
+        try:
+            driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument",
+                                   {"identifier": _prev_id})
+        except Exception:
+            pass
+    result = driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
+                                    {"source": _FETCH_INTERCEPTOR})
+    driver._naukri_interceptor_id = result.get("identifier", "")
     try:
         driver.execute_script("window._naukriJobDetails = null;")
         driver.execute_script("window._naukriJobDetailsUrl = null;")

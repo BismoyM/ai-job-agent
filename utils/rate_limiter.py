@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 # (min_delay, max_delay, max_requests_per_session)
 PORTAL_LIMITS = {
     "linkedin": {"min_delay": 3.0, "max_delay": 8.0, "max_requests": 100},
-    "naukri":   {"min_delay": 2.0, "max_delay": 4.0, "max_requests": 150},
+    "naukri":   {"min_delay": 2.0, "max_delay": 4.0, "max_requests": 300},
     "indeed":   {"min_delay": 2.0, "max_delay": 5.0, "max_requests": 40},
     "weworkremotely": {"min_delay": 1.5, "max_delay": 3.5, "max_requests": 30},
     "remoteok": {"min_delay": 1.5, "max_delay": 3.5, "max_requests": 20},

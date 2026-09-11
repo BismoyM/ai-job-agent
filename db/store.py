@@ -422,6 +422,28 @@ def get_eligible_queued_jobs(portal: str):
         conn.close()
 
 
+def get_eligible_easy_apply_jobs(portal: str, limit: int = 50):
+    """Return ELIGIBLE + EASY_APPLY + NOT_STARTED jobs for backlog drain.
+
+    These jobs were discovered in earlier runs but never applied to, typically
+    because they aged out of the weekly search filter and stopped appearing.
+    Ordered by match_score DESC so the best matches are attempted first.
+    """
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE portal=? AND eligibility_status='ELIGIBLE' "
+            "AND application_method='EASY_APPLY' "
+            "AND application_status IN ('NOT_STARTED', 'FAILED') "
+            "AND length(description) >= 200 "
+            "ORDER BY match_score DESC LIMIT ?",
+            (portal, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
 def write_checkpoint(run_id: str, job_id: int, state: str, attempt: int = 0,
                      error: str = None) -> int:
     """Append a checkpoint row for crash recovery / audit. Returns row id."""

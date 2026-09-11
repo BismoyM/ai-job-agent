@@ -88,6 +88,14 @@ SEARCH_CONFIGS = [
     {"query": "Protocol Test Engineer", "location": "Worldwide", "f_WT": "2"},
     {"query": "Network Security Test Engineer", "location": "Worldwide", "f_WT": "2"},
     {"query": "SDET network", "location": "Worldwide", "f_WT": "2"},
+    # --- Core SDET / QA-automation (candidate's primary profile per profile.json) ---
+    {"query": "SDET", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Software Development Engineer in Test", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "QA Automation Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Test Automation Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "Python Automation Engineer", "location": "India", "f_WT": "1%2C2%2C3"},
+    {"query": "SDET", "location": "Worldwide", "f_WT": "2"},
+    {"query": "QA Automation Engineer", "location": "Worldwide", "f_WT": "2"},
 ]
 
 # Backwards-compat alias (some callers/tests may reference JOB_TITLES).
@@ -120,6 +128,7 @@ def build_driver(headless: bool = False):
     opts.add_argument(f"--user-data-dir={profile_dir}")
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
     opts.add_argument("--window-size=1400,900")
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument(
@@ -134,6 +143,7 @@ def build_driver(headless: bool = False):
         "profile.password_manager_enabled": False,
     })
     driver = webdriver.Chrome(options=opts)
+    driver.set_page_load_timeout(60)
     # Patch navigator.webdriver fingerprint
     driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
         "source": (
@@ -1260,6 +1270,133 @@ def attempt_easy_apply(driver, job_detail: dict, cv_path: str):
         return "FAILED", "", None
 
 
+def _perform_easy_apply(driver, detail: dict, job_id: int, cv_path: str, run_id: str) -> str:
+    """Queue a job, run the Easy Apply flow, and persist the outcome.
+
+    Returns the resulting application status ('SUBMITTED', 'UNKNOWN', 'FAILED', ...).
+    Callers own the caps / dry-run / state-guard checks and the per-run applied
+    counter. Shared by the discovery loop and the backlog re-apply path so both
+    record applications identically.
+    """
+    store.update_job_state(job_id, JobState.QUEUED.value)
+    store.update_job_application_state(
+        job_id, application_status=AppStatus.APPLYING.value,
+        application_attempted_at=store.utcnow_iso(),
+    )
+    store.write_checkpoint(run_id, job_id, AppStatus.APPLYING.value)
+    status, conf, evidence = attempt_easy_apply(driver, detail, cv_path)
+
+    if status == "SUBMITTED":
+        store.record_application(
+            job_id, PORTAL, "SUBMITTED", run_id=run_id,
+            submitted_at=store.utcnow_iso(), evidence_path=evidence,
+            confirmation_text=conf,
+        )
+        store.update_job_application_state(
+            job_id, application_status="SUBMITTED",
+            application_submitted_at=store.utcnow_iso(),
+            verification_status="VERIFIED",
+        )
+        store.update_job_state(job_id, JobState.DONE.value)
+        store.write_checkpoint(run_id, job_id, AppStatus.SUBMITTED.value)
+        store.increment_daily(PORTAL)
+    else:
+        store.record_application(
+            job_id, PORTAL, status, run_id=run_id,
+            evidence_path=evidence,
+            error=None if status == "UNKNOWN" else "apply failed",
+        )
+        store.update_job_application_state(
+            job_id, application_status=status,
+            verification_status="UNVERIFIED" if status == "UNKNOWN" else "FAILED",
+            last_error=None if status == "UNKNOWN" else "apply failed",
+        )
+        store.update_job_state(job_id, JobState.DONE.value)
+        store.write_checkpoint(run_id, job_id, status)
+
+    time.sleep(random.uniform(3, 7))
+    return status
+
+
+def _reapply_candidate(existing: dict) -> bool:
+    """True when an already-stored LinkedIn job is worth re-scoring for a possible
+    re-apply: an Easy-Apply posting that was never successfully submitted
+    (NOT_STARTED/FAILED) and carries a real stored description we can re-score
+    without reloading the detail page. Terminal/committed states
+    (SUBMITTED/APPLYING/UNKNOWN/MANUAL_REVIEW) are never reopened.
+
+    This lets scorer changes reach the stored backlog — not only newly-discovered
+    jobs — mirroring Naukri's duplicate-refresh behaviour.
+    """
+    if not existing:
+        return False
+    if (existing.get("application_status") or "").upper() not in ("NOT_STARTED", "FAILED"):
+        return False
+    if (existing.get("application_method") or "").upper() != "EASY_APPLY":
+        return False
+    if len(existing.get("description") or "") < 200:
+        return False
+    return True
+
+
+def _reapply_existing_job(driver, existing: dict, cv_path: str, run_id: str) -> str:
+    """Re-score a stored Easy-Apply job from its saved description and, if it now
+    qualifies for AUTO_APPLY, submit it. The refreshed score/eligibility is
+    persisted either way. Returns the apply status, or '' when the job did not
+    qualify or was already applied.
+    """
+    result = score_job(existing.get("title", "") or "",
+                       existing.get("description", "") or "",
+                       existing.get("location", "") or "")
+    # Persist the refreshed score so the DB reflects the current scorer. upsert_job
+    # matches on portal+source_job_id (row already exists) and preserves
+    # application_status, so this never resets committed application state.
+    store.upsert_job({
+        "portal": PORTAL,
+        "source_job_id": existing["source_job_id"],
+        "canonical_url": existing.get("canonical_url"),
+        "company": existing.get("company", ""),
+        "title": existing.get("title", ""),
+        "location": existing.get("location", ""),
+        "remote_type": existing.get("remote_type", "UNKNOWN"),
+        "description": (existing.get("description") or "")[:5000],
+        "skills": result["skills"],
+        "job_hash": existing.get("job_hash"),
+        "application_method": existing.get("application_method", "EASY_APPLY"),
+        "match_score": result["total"],
+        "automation_fit": result["automation_fit"],
+        "network_security_fit": result["network_security_fit"],
+        "match_reasons": result["match_reasons"],
+        "rejection_reasons": result["rejection_reasons"],
+        "eligibility_status": result["eligibility"],
+        "application_status": existing.get("application_status", "NOT_STARTED"),
+    })
+    if result["eligibility"] == "ELIGIBLE":
+        store.update_job_state(existing["id"], JobState.ELIGIBLE.value)
+    elif result["total"] > 0:
+        store.update_job_state(existing["id"], JobState.SCORED.value)
+
+    if result["decision"] != "AUTO_APPLY":
+        return ""
+    if already_applied(store, existing["id"]):
+        return ""
+
+    detail = {
+        "source_job_id": existing["source_job_id"],
+        "canonical_url": existing.get("canonical_url"),
+        "url": existing.get("canonical_url"),
+        "title": existing.get("title", ""),
+        "company": existing.get("company", ""),
+        "location": existing.get("location", ""),
+        "description": existing.get("description", "") or "",
+        "remote_type": existing.get("remote_type", "UNKNOWN"),
+        "easy_apply": True,
+    }
+    logger.info("LinkedIn re-apply (backlog): %s @ %s — rescored %d/%s",
+                detail["title"], detail["company"], result["total"], result["decision"])
+    return _perform_easy_apply(driver, detail, existing["id"], cv_path, run_id)
+
+
 def run(email: str, password: str, cv_path: str, max_apply: int = 20,
         min_score: float = AUTO_APPLY_MIN, headless: bool = False,
         run_id: str = None, dry_run: bool = False,
@@ -1278,6 +1415,28 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
             logger.error("❌ LinkedIn: aborting run — login not verified.")
             return 0, 0, 1
         store.update_portal_health(PORTAL, login_status="OK")
+
+        # Drain the backlog: apply to ELIGIBLE + NOT_STARTED + EASY_APPLY jobs from
+        # previous runs that aged out of the weekly search and will never re-appear.
+        backlog = store.get_eligible_easy_apply_jobs(PORTAL, limit=50)
+        if backlog:
+            logger.info("LinkedIn backlog: %d queued ELIGIBLE jobs to attempt", len(backlog))
+        for existing in backlog:
+            if dry_run:
+                logger.info("DRY RUN backlog: would apply to %s @ %s (score %d)",
+                            existing.get("title"), existing.get("company"),
+                            existing.get("match_score", 0))
+                applied += 1
+                continue
+            if applied >= max_apply:
+                logger.info("LinkedIn: per-run cap reached (backlog).")
+                break
+            if store.daily_limit_reached(PORTAL, daily_portal_max, daily_total_max):
+                logger.info("LinkedIn: daily limit reached (backlog).")
+                break
+            status = _reapply_existing_job(driver, existing, cv_path, run_id)
+            if status == "SUBMITTED":
+                applied += 1
 
         for config in SEARCH_CONFIGS:
             try:
@@ -1341,9 +1500,25 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
                     continue
                 seen_this_run.add(source_id)
 
-                # Dedup BEFORE scraping detail.
-                if store.job_exists(PORTAL, source_id) or store.find_job_by_canonical(canonical):
+                # Dedup BEFORE scraping detail. Already-stored jobs are normally
+                # skipped, but re-score stored Easy-Apply jobs that were never
+                # successfully applied (using their saved description — no extra
+                # detail-page load) and re-apply if they now qualify. This lets
+                # scorer changes act on the existing backlog, not just newly
+                # discovered jobs. Skipped in dry-run to keep it side-effect free.
+                existing = (store.find_job_by_source(PORTAL, source_id)
+                            or store.find_job_by_canonical(canonical))
+                if existing:
                     duplicates += 1
+                    if not dry_run and _reapply_candidate(existing):
+                        if applied >= max_apply:
+                            logger.info("LinkedIn: per-run cap reached.")
+                            break
+                        if store.daily_limit_reached(PORTAL, daily_portal_max, daily_total_max):
+                            logger.info("LinkedIn: daily limit reached.")
+                            break
+                        if _reapply_existing_job(driver, existing, cv_path, run_id) == "SUBMITTED":
+                            applied += 1
                     continue
 
                 # Use card data — only load detail page if job scores well AND is Easy Apply
@@ -1457,44 +1632,8 @@ def run(email: str, password: str, cv_path: str, max_apply: int = 20,
 
                 detail["source_job_id"] = source_id
                 detail["canonical_url"] = canonical
-                store.update_job_state(job_id, JobState.QUEUED.value)
-                store.update_job_application_state(
-                    job_id, application_status=AppStatus.APPLYING.value,
-                    application_attempted_at=store.utcnow_iso(),
-                )
-                store.write_checkpoint(run_id, job_id, AppStatus.APPLYING.value)
-                status, conf, evidence = attempt_easy_apply(driver, detail, cv_path)
-
-                if status == "SUBMITTED":
-                    store.record_application(
-                        job_id, PORTAL, "SUBMITTED", run_id=run_id,
-                        submitted_at=store.utcnow_iso(), evidence_path=evidence,
-                        confirmation_text=conf,
-                    )
-                    store.update_job_application_state(
-                        job_id, application_status="SUBMITTED",
-                        application_submitted_at=store.utcnow_iso(),
-                        verification_status="VERIFIED",
-                    )
-                    store.update_job_state(job_id, JobState.DONE.value)
-                    store.write_checkpoint(run_id, job_id, AppStatus.SUBMITTED.value)
-                    store.increment_daily(PORTAL)
+                if _perform_easy_apply(driver, detail, job_id, cv_path, run_id) == "SUBMITTED":
                     applied += 1
-                else:
-                    store.record_application(
-                        job_id, PORTAL, status, run_id=run_id,
-                        evidence_path=evidence,
-                        error=None if status == "UNKNOWN" else "apply failed",
-                    )
-                    store.update_job_application_state(
-                        job_id, application_status=status,
-                        verification_status="UNVERIFIED" if status == "UNKNOWN" else "FAILED",
-                        last_error=None if status == "UNKNOWN" else "apply failed",
-                    )
-                    store.update_job_state(job_id, JobState.DONE.value)
-                    store.write_checkpoint(run_id, job_id, status)
-
-                time.sleep(random.uniform(3, 7))
 
             if applied >= max_apply:
                 break

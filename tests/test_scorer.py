@@ -209,11 +209,41 @@ def test_decision_bands_consistent():
         r = _score(job)
         t, dec = r["total"], r["apply_decision"]
         if dec == "AUTO_APPLY":
-            assert t >= AUTO_APPLY_MIN
+            # AUTO_APPLY is valid when the networking-weighted total clears the
+            # band, OR when a genuine SDET/QA-automation role qualifies via the
+            # core-fit path (decoupled from the networking-weighted total).
+            assert t >= AUTO_APPLY_MIN or r["tier"] <= 3
         elif dec == "REVIEW":
             assert REVIEW_MIN <= t < AUTO_APPLY_MIN
         elif dec == "STORE":
             assert STORE_MIN <= t < REVIEW_MIN
+
+
+def test_sdet_roles_now_auto_apply():
+    # The candidate is an SDET (profile.json lists SDET/automation skills as
+    # must-have). Generic SDET/QA-automation roles with strong core-skill
+    # evidence must now qualify to auto-apply, even without a networking domain.
+    jobs = [
+        JOB_SDET,
+        ("Senior SDET",
+         "Python, pytest, Selenium, REST API automation, CI/CD, framework design, 5 years",
+         "Remote", ""),
+        ("QA Automation Engineer",
+         "Selenium, Python, pytest, CI/CD, automation framework", "Remote", ""),
+    ]
+    for job in jobs:
+        r = _score(job)
+        assert r["eligibility"] == "ELIGIBLE", job[0]
+        assert r["apply_decision"] == "AUTO_APPLY", job[0]
+        assert r["priority"] in ("P2", "P3"), job[0]
+
+
+def test_manual_qa_without_automation_not_auto_applied():
+    # Pure manual QA with no real automation signal must NOT be auto-applied.
+    for job in (JOB_MANUAL,
+                ("QA Tester", "manual testing, test cases, defect reporting", "Remote", "")):
+        r = _score(job)
+        assert r["apply_decision"] != "AUTO_APPLY", job[0]
 
 
 def test_priority_reject_when_hard_reject():

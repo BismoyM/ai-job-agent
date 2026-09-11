@@ -214,3 +214,117 @@ def test_dry_run_never_writes_application(store):
     # Dry-run path in the scrapers does NOT call record_application.
     assert store.table_counts()["applications"] == 0
     assert store.table_counts()["jobs"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Backlog re-apply: stored Easy-Apply jobs get re-scored and re-applied when the
+# scorer now qualifies them (mirrors Naukri duplicate-refresh).
+# ---------------------------------------------------------------------------
+_SDET_JD = (
+    "We are hiring a Software Development Engineer in Test (SDET). You will build and "
+    "maintain Python test automation frameworks using pytest and Selenium, design REST "
+    "API automation with requests and Postman, integrate suites into CI/CD via Jenkins "
+    "and GitHub Actions, and run tests in Docker containers. Strong Python and test "
+    "framework design skills required."
+)
+_MANUAL_JD = (
+    "Manual QA Engineer responsible for executing regression test cases, writing detailed "
+    "test plans, logging defects in Jira, performing exploratory and user acceptance "
+    "testing, and coordinating with business analysts. This is a fully manual testing role "
+    "focused on exploratory and regression test execution only."
+)
+
+
+def _seed_stored_job(store, title, description, source_id, method="EASY_APPLY",
+                     status="NOT_STARTED", eligibility="HARD_REJECT"):
+    from utils.dedup import compute_job_hash
+    return store.upsert_job({
+        "portal": "linkedin", "source_job_id": source_id,
+        "canonical_url": f"https://www.linkedin.com/jobs/view/{source_id}",
+        "company": "TestCo", "title": title, "location": "Remote, India",
+        "description": description, "match_score": 5,
+        "job_hash": compute_job_hash("linkedin", "TestCo", title),
+        "application_method": method, "eligibility_status": eligibility,
+        "application_status": status,
+    })
+
+
+def test_reapply_candidate_predicate():
+    long_desc = "x" * 250
+    assert li._reapply_candidate({
+        "application_status": "NOT_STARTED", "application_method": "EASY_APPLY",
+        "description": long_desc}) is True
+    assert li._reapply_candidate({
+        "application_status": "FAILED", "application_method": "EASY_APPLY",
+        "description": long_desc}) is True
+    # committed/terminal states are never reopened
+    assert li._reapply_candidate({
+        "application_status": "SUBMITTED", "application_method": "EASY_APPLY",
+        "description": long_desc}) is False
+    # only Easy Apply can be auto-applied
+    assert li._reapply_candidate({
+        "application_status": "NOT_STARTED", "application_method": "EXTERNAL",
+        "description": long_desc}) is False
+    # need a real stored description to re-score without a page reload
+    assert li._reapply_candidate({
+        "application_status": "NOT_STARTED", "application_method": "EASY_APPLY",
+        "description": "too short"}) is False
+
+
+def test_backlog_sdet_job_reapplied(store, monkeypatch):
+    """A stored SDET Easy-Apply job (previously rejected) is re-scored to ELIGIBLE
+    and routed into the apply flow."""
+    calls = {}
+
+    def fake_apply(driver, detail, job_id, cv_path, run_id):
+        calls["job_id"] = job_id
+        calls["title"] = detail["title"]
+        return "SUBMITTED"
+
+    monkeypatch.setattr(li, "_perform_easy_apply", fake_apply)
+    job_id = _seed_stored_job(store, "SDET", _SDET_JD, source_id="900001")
+
+    status = li._reapply_existing_job(None, store.get_job(job_id), cv_path="", run_id="r1")
+
+    assert status == "SUBMITTED"
+    assert calls["job_id"] == job_id
+    # DB reflects the refreshed eligibility.
+    assert store.get_job(job_id)["eligibility_status"] == "ELIGIBLE"
+
+
+def test_backlog_manual_qa_not_reapplied(store, monkeypatch):
+    """A stored manual-QA job re-scores but stays below AUTO_APPLY, so it is never
+    submitted — though its refreshed (low) score is still persisted."""
+    called = {"n": 0}
+
+    def fake_apply(*a, **k):
+        called["n"] += 1
+        return "SUBMITTED"
+
+    monkeypatch.setattr(li, "_perform_easy_apply", fake_apply)
+    job_id = _seed_stored_job(store, "Manual QA Engineer", _MANUAL_JD, source_id="900002")
+
+    status = li._reapply_existing_job(None, store.get_job(job_id), cv_path="", run_id="r1")
+
+    assert status == ""
+    assert called["n"] == 0
+    assert store.get_job(job_id)["eligibility_status"] != "ELIGIBLE"
+
+
+def test_backlog_reapply_skips_already_applied(store, monkeypatch):
+    """Even if a stored job now qualifies, an existing application row blocks a
+    second submit (idempotency)."""
+    called = {"n": 0}
+
+    def fake_apply(*a, **k):
+        called["n"] += 1
+        return "SUBMITTED"
+
+    monkeypatch.setattr(li, "_perform_easy_apply", fake_apply)
+    job_id = _seed_stored_job(store, "SDET", _SDET_JD, source_id="900003")
+    store.record_application(job_id, "linkedin", "SUBMITTED", confirmation_text="applied")
+
+    status = li._reapply_existing_job(None, store.get_job(job_id), cv_path="", run_id="r1")
+
+    assert status == ""
+    assert called["n"] == 0

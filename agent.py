@@ -72,7 +72,7 @@ PROFILE = _load_profile()
 CV_PATH = os.getenv("CV_PATH", str(Path.home() / "Downloads" / "Bismoy_MaharanaSDET.pdf"))
 INTERVAL_HOURS = float(os.getenv("INTERVAL_HOURS", "6"))
 # Auto-apply only at high confidence.
-MIN_APPLY_SCORE = float(os.getenv("MIN_APPLY_SCORE", "85"))
+MIN_APPLY_SCORE = float(os.getenv("MIN_APPLY_SCORE", "55"))
 # Store threshold (keep review-queue + low-score visibility).
 MIN_STORE_SCORE = float(os.getenv("MIN_STORE_SCORE", "40"))
 MAX_PER_DAY = int(PROFILE.get("schedule", {}).get("max_applications_per_day", 30))
@@ -169,18 +169,28 @@ def run_once(headless: bool = False, dry_run: bool = False) -> bool:
     # --- LinkedIn ---
     if LINKEDIN_EMAIL and LINKEDIN_PASSWORD:
         logger.info("▶ LinkedIn (Easy Apply) [budget ~10%%]...")
-        try:
-            f, a, e = linkedin.run(
-                email=LINKEDIN_EMAIL, password=LINKEDIN_PASSWORD,
-                cv_path=CV_PATH, max_apply=LINKEDIN_MAX, min_score=MIN_APPLY_SCORE,
-                headless=headless, run_id=run_id, dry_run=dry_run,
-                daily_portal_max=LINKEDIN_MAX, daily_total_max=MAX_PER_DAY,
-            )
-            counters.update(linkedin_found=f, linkedin_applied=a, linkedin_errors=e)
-            portal_errors += e
-        except Exception as e:  # noqa: BLE001
-            logger.error("LinkedIn failed: %s", e)
-            portal_errors += 1
+        for _li_attempt in range(2):
+            try:
+                f, a, e = linkedin.run(
+                    email=LINKEDIN_EMAIL, password=LINKEDIN_PASSWORD,
+                    cv_path=CV_PATH, max_apply=LINKEDIN_MAX, min_score=MIN_APPLY_SCORE,
+                    headless=headless, run_id=run_id, dry_run=dry_run,
+                    daily_portal_max=LINKEDIN_MAX, daily_total_max=MAX_PER_DAY,
+                )
+                counters.update(linkedin_found=f, linkedin_applied=a, linkedin_errors=e)
+                portal_errors += e
+                if e > 0 and a == 0 and _li_attempt == 0:
+                    logger.info("LinkedIn: errors=%d applied=0 — retrying in 30s...", e)
+                    time.sleep(30)
+                    continue
+                break
+            except Exception as e:  # noqa: BLE001
+                logger.error("LinkedIn failed (attempt %d/2): %s", _li_attempt + 1, e)
+                if _li_attempt == 0:
+                    logger.info("LinkedIn: retrying in 30s...")
+                    time.sleep(30)
+                else:
+                    portal_errors += 1
     else:
         logger.warning("LinkedIn credentials not set — skipping.")
 
